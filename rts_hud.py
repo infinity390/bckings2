@@ -68,7 +68,10 @@ FONT_5X7 = {
     ":": ["00000", "00100", "00100", "00000", "00100", "00100", "00000"],
     "/": ["00001", "00010", "00100", "00100", "01000", "10000", "00000"],
     "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+    "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
     ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
+    "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
+    ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
 }
 
 
@@ -91,6 +94,67 @@ def build_selection_circle(center_xz, radius=0.95, segments=48, y=0.06):
             for p in tri:
                 verts.extend((*p, *normal, *SELECTION_GREEN))
     return verts
+
+
+def build_ghost_marker(center_xz, radius=2.55, valid=True, segments=48, y=0.08):
+    cx, cz = center_xz
+    verts = []
+    normal = (0.0, 1.0, 0.0)
+    r_inner, r_outer = radius - 0.10, radius + 0.10
+    tint = (0.18, 0.72, 0.35) if valid else (0.85, 0.25, 0.20)
+
+    for i in range(segments):
+        a0 = 2.0 * PI * i / segments
+        a1 = 2.0 * PI * (i + 1) / segments
+        c0, s0 = math.cos(a0), math.sin(a0)
+        c1, s1 = math.cos(a1), math.sin(a1)
+        p0 = (cx + r_inner * c0, y, cz + r_inner * s0)
+        p1 = (cx + r_outer * c0, y, cz + r_outer * s0)
+        p2 = (cx + r_outer * c1, y, cz + r_outer * s1)
+        p3 = (cx + r_inner * c1, y, cz + r_inner * s1)
+        for tri in ((p0, p1, p2), (p0, p2, p3)):
+            for p in tri:
+                verts.extend((*p, *normal, *tint))
+    return verts
+
+
+def _draw_text_at(text, x, y, pixel=2.0, color=(0.96, 0.95, 0.90, 1.0)):
+    advance = 6 * pixel
+    glColor4f(*color)
+    glBegin(GL_QUADS)
+    for idx, ch in enumerate(text.lower()):
+        rows = FONT_5X7.get(ch)
+        if not rows:
+            continue
+        gx = x + idx * advance
+        for r, bits in enumerate(rows):
+            for c, bit in enumerate(bits):
+                if bit == "1":
+                    px, py = gx + c * pixel, y + r * pixel
+                    glVertex2f(px, py)
+                    glVertex2f(px + pixel, py)
+                    glVertex2f(px + pixel, py + pixel)
+                    glVertex2f(px, py + pixel)
+    glEnd()
+
+
+def _draw_rect(x, y, w, h, bg_rgba, border_rgba=None):
+    glColor4f(*bg_rgba)
+    glBegin(GL_QUADS)
+    glVertex2f(x, y)
+    glVertex2f(x + w, y)
+    glVertex2f(x + w, y + h)
+    glVertex2f(x, y + h)
+    glEnd()
+    if border_rgba is not None:
+        glColor4f(*border_rgba)
+        glLineWidth(1.5)
+        glBegin(GL_LINE_LOOP)
+        glVertex2f(x, y)
+        glVertex2f(x + w, y)
+        glVertex2f(x + w, y + h)
+        glVertex2f(x, y + h)
+        glEnd()
 
 
 def _draw_2d_box(lines, win_size, xpos, ypos, border_rgba, shader_program):
@@ -121,35 +185,9 @@ def _draw_2d_box(lines, win_size, xpos, ypos, border_rgba, shader_program):
     glPushMatrix()
     glLoadIdentity()
 
-    glColor4f(0.07, 0.08, 0.10, 0.90)
-    glBegin(GL_QUADS)
-    for x, y in ((bx, by), (bx + box_w, by), (bx + box_w, by + box_h), (bx, by + box_h)):
-        glVertex2f(x, y)
-    glEnd()
-
-    glColor4f(*border_rgba)
-    glLineWidth(1.5)
-    glBegin(GL_LINE_LOOP)
-    for x, y in ((bx, by), (bx + box_w, by), (bx + box_w, by + box_h), (bx, by + box_h)):
-        glVertex2f(x, y)
-    glEnd()
-
-    glColor4f(0.96, 0.95, 0.90, 1.0)
-    glBegin(GL_QUADS)
+    _draw_rect(bx, by, box_w, box_h, (0.07, 0.08, 0.10, 0.90), border_rgba)
     for row_i, text in enumerate(lines):
-        gy = by + pad_y + row_i * line_h
-        for idx, ch in enumerate(text.lower()):
-            rows = FONT_5X7.get(ch)
-            if not rows:
-                continue
-            gx = bx + pad_x + idx * advance
-            for r, bits in enumerate(rows):
-                for c, bit in enumerate(bits):
-                    if bit == "1":
-                        px, py = gx + c * pixel, gy + r * pixel
-                        for x, y in ((px, py), (px + pixel, py), (px + pixel, py + pixel), (px, py + pixel)):
-                            glVertex2f(x, y)
-    glEnd()
+        _draw_text_at(text, bx + pad_x, by + pad_y + row_i * line_h, pixel=pixel)
 
     glPopMatrix()
     glMatrixMode(GL_PROJECTION)
@@ -188,18 +226,122 @@ def draw_selection_box(win_size, start_xy, end_xy, shader_program):
     glPushMatrix()
     glLoadIdentity()
 
-    glColor4f(0.12, 0.95, 0.25, 0.16)
-    glBegin(GL_QUADS)
-    for x, y in ((left, top), (right, top), (right, bottom), (left, bottom)):
-        glVertex2f(x, y)
-    glEnd()
+    _draw_rect(left, top, right - left, bottom - top, (0.12, 0.95, 0.25, 0.16), (*SELECTION_GREEN, 0.95))
 
-    glColor4f(*SELECTION_GREEN, 0.95)
-    glLineWidth(1.5)
-    glBegin(GL_LINE_LOOP)
-    for x, y in ((left, top), (right, top), (right, bottom), (left, bottom)):
-        glVertex2f(x, y)
-    glEnd()
+    glPopMatrix()
+    glMatrixMode(GL_PROJECTION)
+    glPopMatrix()
+    glMatrixMode(GL_MODELVIEW)
+    glDisable(GL_BLEND)
+    glEnable(GL_DEPTH_TEST)
+    glUseProgram(shader_program)
+
+
+def wood_menu_buttons(win_size, menu_open=True):
+    buttons = [
+        ("toggle_menu", 14.0, 14.0, 196.0, 32.0),
+    ]
+    if not menu_open:
+        return buttons
+    px, py, pw = 14.0, 54.0, 268.0
+    row_h = 34.0
+    gap = 6.0
+    actions = (
+        "plan_barracks",
+        "dispatch_workers_build",
+        "dispatch_workers_chop",
+        "train_worker",
+        "train_warrior",
+        "wood_target_prev",
+        "wood_target_next",
+        "add_wood_25",
+    )
+    for i, action in enumerate(actions):
+        buttons.append((action, px, py + 44.0 + i * (row_h + gap), pw, row_h))
+    return buttons
+
+
+def hit_wood_menu_button(win_size, xpos, ypos, menu_open=True):
+    for action, x, y, w, h in wood_menu_buttons(win_size, menu_open=menu_open):
+        if x <= xpos <= x + w and y <= ypos <= y + h:
+            return action
+    return None
+
+
+def draw_wood_menu(
+    win_size,
+    wood,
+    wood_target,
+    barracks_cost,
+    worker_cost,
+    warrior_cost,
+    barracks_state,
+    worker_count,
+    warrior_count,
+    selected_workers,
+    selected_barracks,
+    menu_open,
+    shader_program,
+):
+    win_w, win_h = max(1, win_size[0]), max(1, win_size[1])
+    glUseProgram(0)
+    glDisable(GL_DEPTH_TEST)
+    glEnable(GL_BLEND)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
+    glMatrixMode(GL_PROJECTION)
+    glPushMatrix()
+    glLoadIdentity()
+    glOrtho(0.0, float(win_w), float(win_h), 0.0, -1.0, 1.0)
+    glMatrixMode(GL_MODELVIEW)
+    glPushMatrix()
+    glLoadIdentity()
+
+    rects = {name: (x, y, w, h) for name, x, y, w, h in wood_menu_buttons(win_size, menu_open=menu_open)}
+
+    tx, ty, tw, th = rects["toggle_menu"]
+    _draw_rect(tx, ty, tw, th, (0.09, 0.10, 0.12, 0.92), (0.82, 0.66, 0.35, 0.95))
+    _draw_text_at(f"wood: {int(wood)}/{int(wood_target)}", tx + 10.0, ty + 9.0, pixel=2.0, color=(0.95, 0.85, 0.55, 1.0))
+
+    if menu_open:
+        px, py, pw = 14.0, 54.0, 268.0
+        ph = 374.0
+        _draw_rect(px, py, pw, ph, (0.06, 0.07, 0.09, 0.92), (0.72, 0.58, 0.32, 0.92))
+        _draw_text_at("camp orders (tab)", px + 10.0, py + 10.0, pixel=2.0, color=(0.97, 0.94, 0.86, 1.0))
+        _draw_text_at(
+            f"sel w:{selected_workers} b:{selected_barracks} | tot w:{worker_count} f:{warrior_count}",
+            px + 10.0,
+            py + 26.0,
+            pixel=1.5,
+            color=(0.76, 0.82, 0.78, 1.0),
+        )
+
+        labels = {
+            "plan_barracks": f"place barracks ({barracks_cost}w)",
+            "dispatch_workers_build": "sel workers: build barrack",
+            "dispatch_workers_chop": "sel workers: chop oak tree",
+            "train_worker": f"train worker ({worker_cost}w)",
+            "train_warrior": f"train warrior ({warrior_cost}w)",
+            "wood_target_prev": "wood goal: -25",
+            "wood_target_next": "wood goal: +25",
+            "add_wood_25": "stash +25 wood",
+        }
+        for key, text in labels.items():
+            bx, by, bw, bh = rects[key]
+            enabled = True
+            if key == "plan_barracks":
+                enabled = wood >= barracks_cost
+            elif key in ("dispatch_workers_build", "dispatch_workers_chop"):
+                enabled = selected_workers > 0
+            elif key == "train_worker":
+                enabled = wood >= worker_cost
+            elif key == "train_warrior":
+                enabled = selected_barracks > 0 and wood >= warrior_cost
+
+            bg = (0.16, 0.20, 0.17, 0.95) if enabled else (0.19, 0.11, 0.11, 0.92)
+            bd = (0.35, 0.78, 0.45, 0.92) if enabled else (0.78, 0.30, 0.28, 0.88)
+            _draw_rect(bx, by, bw, bh, bg, bd)
+            _draw_text_at(text, bx + 10.0, by + 11.0, pixel=2.0)
 
     glPopMatrix()
     glMatrixMode(GL_PROJECTION)
