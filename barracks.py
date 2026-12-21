@@ -129,9 +129,9 @@ class BarracksMeshBuilder:
                 c = pts[i + 1][jn]
                 d = pts[i][jn]
                 if i != 0:
-                    self.triangle(a, b, c, color)
+                    self.triangle(a, c, b, color)
                 if i != stacks - 1:
-                    self.triangle(a, c, d, color)
+                    self.triangle(a, d, c, color)
 
     def box(self, center, size, color):
         hx, hy, hz = size[0] * 0.5, size[1] * 0.5, size[2] * 0.5
@@ -173,9 +173,9 @@ class BarracksMeshBuilder:
                 c = rings[i + 1][jn]
                 d = rings[i][jn]
                 if i == 0:
-                    self.triangle(a, b, c, color)
+                    self.triangle(a, c, b, color)
                 else:
-                    self.quad(a, b, c, d, color)
+                    self.quad(a, d, c, b, color)
 
     def wood_ribs(self, radius=2.14, height=2.24, count=8, segs=6):
         """Curved wooden support poles arching over the dome and meeting at the top."""

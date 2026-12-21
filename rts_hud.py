@@ -26,9 +26,12 @@ from OpenGL.GL import (
 )
 
 PI = math.pi
+MENU_HEIGHT = 298.0
 SELECTION_GREEN = (0.12, 0.95, 0.25)
 
 FONT_5X7 = {
+    "|": ["00100"] * 7,
+    "!": ["00100", "00100", "00100", "00100", "00100", "00000", "00100"],
     "a": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
     "b": ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
     "c": ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
@@ -198,8 +201,13 @@ def _draw_2d_box(lines, win_size, xpos, ypos, border_rgba, shader_program):
     glUseProgram(shader_program)
 
 
+def draw_tooltip_action(text, win_size, xpos, ypos, shader_program):
+    border = (0.95, 0.35, 0.25, 0.95) if text == "attack" else (0.35, 0.85, 0.45, 0.95)
+    _draw_2d_box([text], win_size, xpos, ypos, border, shader_program)
+
+
 def draw_tooltip_attack(win_size, xpos, ypos, shader_program):
-    _draw_2d_box(["attack"], win_size, xpos, ypos, (0.95, 0.35, 0.25, 0.95), shader_program)
+    draw_tooltip_action("attack", win_size, xpos, ypos, shader_program)
 
 
 def draw_info_panel(win_size, xpos, ypos, lines, shader_program):
@@ -243,7 +251,7 @@ def wood_menu_buttons(win_size, menu_open=True):
     ]
     if not menu_open:
         return buttons
-    px, py, pw = 14.0, 54.0, 268.0
+    px, py, pw = 14.0, 54.0, 340.0
     row_h = 34.0
     gap = 6.0
     actions = (
@@ -252,9 +260,7 @@ def wood_menu_buttons(win_size, menu_open=True):
         "dispatch_workers_chop",
         "train_worker",
         "train_warrior",
-        "wood_target_prev",
-        "wood_target_next",
-        "add_wood_25",
+        "plan_tower",
     )
     for i, action in enumerate(actions):
         buttons.append((action, px, py + 44.0 + i * (row_h + gap), pw, row_h))
@@ -271,11 +277,10 @@ def hit_wood_menu_button(win_size, xpos, ypos, menu_open=True):
 def draw_wood_menu(
     win_size,
     wood,
-    wood_target,
     barracks_cost,
+    tower_cost,
     worker_cost,
     warrior_cost,
-    barracks_state,
     worker_count,
     warrior_count,
     selected_workers,
@@ -301,11 +306,11 @@ def draw_wood_menu(
 
     tx, ty, tw, th = rects["toggle_menu"]
     _draw_rect(tx, ty, tw, th, (0.09, 0.10, 0.12, 0.92), (0.82, 0.66, 0.35, 0.95))
-    _draw_text_at(f"wood: {int(wood)}/{int(wood_target)}", tx + 10.0, ty + 9.0, pixel=2.0, color=(0.95, 0.85, 0.55, 1.0))
+    _draw_text_at(f"wood: {int(wood)}", tx + 10.0, ty + 9.0, pixel=2.0, color=(0.95, 0.85, 0.55, 1.0))
 
     if menu_open:
-        px, py, pw = 14.0, 54.0, 268.0
-        ph = 374.0
+        px, py, pw = 14.0, 54.0, 340.0
+        ph = MENU_HEIGHT - py
         _draw_rect(px, py, pw, ph, (0.06, 0.07, 0.09, 0.92), (0.72, 0.58, 0.32, 0.92))
         _draw_text_at("camp orders (tab)", px + 10.0, py + 10.0, pixel=2.0, color=(0.97, 0.94, 0.86, 1.0))
         _draw_text_at(
@@ -318,13 +323,11 @@ def draw_wood_menu(
 
         labels = {
             "plan_barracks": f"place barracks ({barracks_cost}w)",
-            "dispatch_workers_build": "sel workers: build barrack",
+            "dispatch_workers_build": "sel workers: build / repair",
             "dispatch_workers_chop": "sel workers: chop oak tree",
             "train_worker": f"train worker ({worker_cost}w)",
             "train_warrior": f"train warrior ({warrior_cost}w)",
-            "wood_target_prev": "wood goal: -25",
-            "wood_target_next": "wood goal: +25",
-            "add_wood_25": "stash +25 wood",
+            "plan_tower": f"place guard tower ({tower_cost}w)",
         }
         for key, text in labels.items():
             bx, by, bw, bh = rects[key]
@@ -335,6 +338,8 @@ def draw_wood_menu(
                 enabled = selected_workers > 0
             elif key == "train_worker":
                 enabled = wood >= worker_cost
+            elif key == "plan_tower":
+                enabled = wood >= tower_cost
             elif key == "train_warrior":
                 enabled = selected_barracks > 0 and wood >= warrior_cost
 
@@ -350,3 +355,53 @@ def draw_wood_menu(
     glDisable(GL_BLEND)
     glEnable(GL_DEPTH_TEST)
     glUseProgram(shader_program)
+
+
+def over_wood_menu(xpos, ypos, menu_open):
+    return menu_open and 14.0 <= xpos <= 354.0 and 54.0 <= ypos <= MENU_HEIGHT
+
+
+def _begin_2d(win_size):
+    glUseProgram(0)
+    glDisable(GL_DEPTH_TEST)
+    glEnable(GL_BLEND)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+    glMatrixMode(GL_PROJECTION)
+    glPushMatrix()
+    glLoadIdentity()
+    glOrtho(0.0, float(max(1, win_size[0])), float(max(1, win_size[1])), 0.0, -1.0, 1.0)
+    glMatrixMode(GL_MODELVIEW)
+    glPushMatrix()
+    glLoadIdentity()
+
+
+def _end_2d(shader_program):
+    glPopMatrix()
+    glMatrixMode(GL_PROJECTION)
+    glPopMatrix()
+    glMatrixMode(GL_MODELVIEW)
+    glDisable(GL_BLEND)
+    glEnable(GL_DEPTH_TEST)
+    glUseProgram(shader_program)
+
+
+def draw_health_bars(win_size, bars, shader_program):
+    """bars: iterable of (screen_x, screen_y, ratio, is_enemy)."""
+    _begin_2d(win_size)
+    for x, y, ratio, enemy in bars:
+        _draw_rect(x - 17, y, 34, 5, (0.05, 0.05, 0.05, 0.85))
+        color = (0.95, 0.25, 0.2, 1.0) if enemy else (0.25, 0.9, 0.35, 1.0)
+        _draw_rect(x - 16, y + 1, 32 * max(0.0, min(1.0, ratio)), 3, color)
+    _end_2d(shader_program)
+
+
+def draw_status(win_size, lines, shader_program, centered=False):
+    _begin_2d(win_size)
+    width = max(len(s) for s in lines) * 12 + 16
+    height = len(lines) * 20 + 10
+    x = (win_size[0] - width) * 0.5 if centered else win_size[0] - width - 14
+    y = (win_size[1] - height) * 0.5 if centered else 14
+    _draw_rect(x, y, width, height, (0.07, 0.08, 0.10, 0.90), (0.85, 0.66, 0.35, 0.95))
+    for i, text in enumerate(lines):
+        _draw_text_at(text, x + 8, y + 8 + i * 20)
+    _end_2d(shader_program)

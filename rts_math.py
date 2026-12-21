@@ -1,5 +1,7 @@
 import math
 
+from terrain import terrain_height
+
 
 def sub(a, b):
     return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
@@ -98,14 +100,15 @@ def intersect_ray_sphere(origin, ray_dir, center, radius):
     return t
 
 
-def intersect_ray_terrain_y0(origin, ray_dir, max_extent=20.0):
-    if abs(ray_dir[1]) < 1e-6:
+def intersect_ray_terrain(origin, ray_dir, max_extent=20.0):
+    """(x, z) where a ray meets the ground, hills included."""
+    if ray_dir[1] > -1e-4:
         return None
-    t = -origin[1] / ray_dir[1]
-    if t < 0.0:
+    height = 0.0
+    for _ in range(8):
+        t = (height - origin[1]) / ray_dir[1]
+        x, z = origin[0] + ray_dir[0] * t, origin[2] + ray_dir[2] * t
+        height = max(0.0, terrain_height(x, z))
+    if t < 0.0 or abs(x) > max_extent or abs(z) > max_extent:
         return None
-    hit_x = origin[0] + ray_dir[0] * t
-    hit_z = origin[2] + ray_dir[2] * t
-    if abs(hit_x) > max_extent or abs(hit_z) > max_extent:
-        return None
-    return (hit_x, hit_z)
+    return (x, z)

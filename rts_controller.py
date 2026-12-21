@@ -1,982 +1,513 @@
+"""Game state: economy, orders, movement, combat and building. Rendering lives in main.py."""
 from dataclasses import dataclass, field
 import math
 
-from flow_field import FlowField
-from rts_math import (
-    intersect_ray_sphere,
-    intersect_ray_terrain_y0,
-    project_to_screen,
-    ray_from_screen,
-)
-from terrain import is_water_cell
+from camp import CAMP_OBSTACLE_RADIUS, ensure_dry_camp_origin
+from guard_tower import GUARD_TOWER_COST, GuardTower
+from navigation import ImprovedNavEngine
+from rts_math import intersect_ray_sphere, intersect_ray_terrain, ray_from_screen
+from terrain import build_terrain_parts, is_water_cell, terrain_height
 
-PI = math.pi
+CAMP_ORIGIN = ensure_dry_camp_origin((9.5, 0.0, -8.5))
+POPULATION_CAP = 14
+CAMP_MAX_HP = 600.0
+STATS = {  # role: (hp, damage, attack seconds, speed)
+    "warrior": (110.0, 16.0, 0.80, 3.4),
+    "worker": (60.0, 0.0, 1.00, 3.2),
+    "raider": (70.0, 9.0, 1.10, 2.4),
+}
 
 
-@dataclass
+def ground_y(x, z):
+    return max(0.0, terrain_height(x, z))
+
+
+def flat_dist(a, b):
+    return math.hypot(a[0] - b[0], a[-1] - b[-1])
+
+
+@dataclass(eq=False)
 class TreeNode:
     name: str
     origin: tuple
     radius: float = 1.15
-    max_wood: int = 48
-    wood_remaining: int = 48
+    max_wood: int = 72
+    wood_remaining: int = 72
     breaking: bool = False
-    break_time: float = 0.0
-    break_duration: float = 1.10
     destroyed: bool = False
+    timer: float = 0.0
     fall_yaw: float = 0.0
+    BREAK_TIME = 1.1
+    REGROW_TIME = 40.0
 
     @property
     def center(self):
-        return (self.origin[0], 1.6, self.origin[2])
+        return (self.origin[0], self.origin[1] + 1.6, self.origin[2])
 
     @property
     def visible(self):
         return not self.destroyed
 
     @property
-    def obstacle(self):
-        return (self.origin[0], self.origin[2], self.radius)
-
-    def update_break(self, dt):
-        if not self.breaking or self.destroyed:
-            return 0.0
-        self.break_time += dt
-        t = min(1.0, self.break_time / self.break_duration)
-        if t >= 1.0:
-            self.breaking = False
-            self.destroyed = True
-            return 1.0
-        return t
+    def choppable(self):
+        return not (self.breaking or self.destroyed) and self.wood_remaining > 0
 
 
-@dataclass
+@dataclass(eq=False)
 class BarracksSite:
     origin: tuple
     radius: float = 2.55
     max_hp: float = 320.0
     hp: float = 320.0
-    fire_ratio: float = 0.50
     state: str = "built"  # "under_construction", "built", "destroyed"
+    team: str = "player"
 
     @property
     def center(self):
-        return (self.origin[0], 1.15, self.origin[2])
-
-    @property
-    def obstacle(self):
-        return (self.origin[0], self.origin[2], self.radius * 0.72)
+        return (self.origin[0], self.origin[1] + 1.15, self.origin[2])
 
     @property
     def visible(self):
-        return self.state in ("under_construction", "built") and self.hp > 0.0
+        return self.state != "destroyed"
 
     @property
     def burning(self):
-        return (
-            self.state == "built"
-            and self.hp > 0.0
-            and (self.hp / self.max_hp) <= self.fire_ratio
-        )
+        return self.state == "built" and 0.0 < self.hp <= self.max_hp * 0.5
 
 
-@dataclass
+@dataclass(eq=False)
 class CampUnit:
     name: str
     pos: list
-    role: str = "warrior"  # "warrior" or "worker"
+    role: str = "warrior"  # "warrior", "worker" or "raider"
+    team: str = "player"
     yaw: float = 0.0
-    radius: float = 1.2
+    radius: float = 0.9
     walk_phase: float = 0.0
-    move_target: tuple = None
-    flow_field: FlowField = None
-    task: str = "idle"  # "idle", "move", "attack_barracks", "chop_tree", "build_barracks"
-    target_tree_idx: int = None
-    target_barracks_idx: int = None
-    attack_active: bool = False
-    attack_time: float = 0.0
-    attack_duration: float = 0.72
-    attack_damage: float = 9.0
-    hit_applied: bool = False
-    gather_active: bool = False
-    gather_time: float = 0.0
-    gather_duration: float = 2.20
-    chop_duration: float = 2.20
-    build_cycle_duration: float = 1.05
-    wood_yield: int = 12
-    build_rate: float = 26.0
-    resources_gathered: int = 0
-    stall_time: float = 0.0
-    center: tuple = field(init=False)
+    task: str = "idle"  # "idle", "move", "chop", "build", "attack"
+    target: object = None  # tree, barracks, enemy unit or "camp"
+    goal: tuple = None
+    path: list = field(default_factory=list)
+    repath: float = 0.0
+    action: float = 0.0  # seconds into the current swing
+    acting: bool = False
+    hit_done: bool = False
+    moving: bool = False
+    dead_time: float = 0.0
 
     def __post_init__(self):
-        self.center = (self.pos[0], 1.05, self.pos[2])
+        self.max_hp, self.damage, self.period, self.speed = STATS[self.role]
+        self.hp = self.max_hp
 
     @property
-    def attack_barracks(self):
-        return self.task == "attack_barracks"
+    def alive(self):
+        return self.hp > 0.0
 
-    @attack_barracks.setter
-    def attack_barracks(self, value):
-        if value:
-            self.task = "attack_barracks"
-        elif self.task == "attack_barracks":
-            self.task = "idle"
+    @property
+    def center(self):
+        return (self.pos[0], self.pos[1] + 0.05, self.pos[2])
 
-    def trigger_attack(self):
-        if self.role != "warrior":
-            return
-        if not self.attack_active:
-            self.attack_active = True
-            self.attack_time = 0.0
-            self.hit_applied = False
+    @property
+    def progress(self):
+        return self.action / self.period if self.acting else 0.0
 
-    def trigger_gather(self):
-        if self.role != "worker":
-            return
-        if not self.gather_active:
-            self.gather_active = True
-            self.gather_time = 0.0
-            self.gather_duration = (
-                self.chop_duration if self.task == "chop_tree" else self.build_cycle_duration
-            )
-
-    def update_attack(self, dt, on_impact=None):
-        if self.role != "warrior" or not self.attack_active:
-            return 0.0
-        self.attack_time += dt
-        progress = self.attack_time / self.attack_duration
-        if progress >= 0.48 and not self.hit_applied:
-            self.hit_applied = True
-            if on_impact is not None:
-                on_impact(self.target_barracks_idx, self.attack_damage)
-        if self.attack_time >= self.attack_duration:
-            self.attack_active = False
-            self.attack_time = 0.0
-            self.hit_applied = False
-            return 0.0
-        return progress
-
-    def update_gather(self, dt, on_chop_wood=None, on_build_barracks=None):
-        if self.role != "worker" or not self.gather_active:
-            return 0.0
-        self.gather_time += dt
-        duration = max(0.05, self.gather_duration)
-        progress = self.gather_time / duration
-        if self.task == "build_barracks" and on_build_barracks is not None:
-            on_build_barracks(self.target_barracks_idx, self.build_rate * dt)
-        if self.gather_time >= duration:
-            if self.task == "chop_tree" and on_chop_wood is not None:
-                taken = on_chop_wood(self.target_tree_idx, self.wood_yield)
-                self.resources_gathered += taken
-            self.gather_active = False
-            self.gather_time = 0.0
-            return 0.0
-        return progress
-
-
-WarriorUnit = CampUnit
+    def order(self, task, goal=None, target=None):
+        self.task, self.goal, self.target = task, goal, target
+        self.path, self.repath = [], 0.0
+        self.acting, self.action, self.hit_done = False, 0.0, False
 
 
 class CampController:
     BARRACKS_COST = 80
+    TOWER_COST = GUARD_TOWER_COST
     WORKER_COST = 40
     WARRIOR_COST = 50
+    barracks_radius = 2.55
 
-    def __init__(
-        self,
-        barracks_origin=(5.2, 0.0, -3.5),
-        barracks_radius=2.55,
-        barracks_stop_dist=3.35,
-        barracks_max_hp=320.0,
-        barracks_fire_ratio=0.50,
-        oak_origin=(0.0, 0.0, 0.0),
-        oak_radius=1.15,
-        tree_spawns=None,
-        warrior_spawns=((3.4, 1.00, 0.0), (2.0, 1.00, 1.6), (4.6, 1.00, 1.4)),
-        worker_spawns=((1.2, 1.00, -1.8), (-0.4, 1.00, -2.5)),
-        warrior_radius=1.2,
-        walk_speed=3.2,
-        arrival_radius=0.22,
-        sep_radius=1.35,
-        sep_weight=1.4,
-        terrain_size=40.0,
-        terrain_divisions=40,
-        water_center=(-6.5, -4.5),
-        water_rx=3.6,
-        water_rz=2.8,
-        starting_wood=120,
-    ):
-        self.wood = int(starting_wood)
-        self.wood_target = 120
+    def __init__(self):
+        self.nav = ImprovedNavEngine(cell_size=1.0, bounds=(-19.5, 19.5, -19.5, 19.5))
+        self.water_cells = build_terrain_parts()[1]
+        self.cursor_pos = (512.0, 512.0)
+        self.reset()
 
-        self.barracks_radius = barracks_radius
-        self.barracks_stop_dist = barracks_stop_dist
-        self._barracks_max_hp = barracks_max_hp
-        self.barracks_fire_ratio = barracks_fire_ratio
-
-        self.barracks_list = [
-            BarracksSite(
-                origin=tuple(barracks_origin),
-                radius=barracks_radius,
-                max_hp=barracks_max_hp,
-                hp=barracks_max_hp,
-                fire_ratio=barracks_fire_ratio,
-                state="built",
-            )
-        ]
-
-        if tree_spawns is None:
-            tree_spawns = (
-                (oak_origin[0], oak_origin[1], oak_origin[2], 48),
-                (-9.5, 0.0, 4.5, 48),
-                (10.5, 0.0, 5.2, 48),
-            )
+    def reset(self):
+        self.wood = 120
+        self.state = "playing"  # "playing", "won", "lost"
+        self.camp_hp = CAMP_MAX_HP
+        self.wave, self.wave_timer = 0, 60.0
+        self.enemies, self.towers, self.arrows = [], [], []
+        self.name_counts = {}
         self.trees = [
-            TreeNode(
-                name=f"Oak Tree {i + 1}",
-                origin=(sp[0], sp[1], sp[2]),
-                radius=oak_radius,
-                max_wood=sp[3],
-                wood_remaining=sp[3],
-                fall_yaw=(i * 67.0) % 360.0,
-            )
-            for i, sp in enumerate(tree_spawns)
+            TreeNode(f"Oak Tree {i + 1}", (x, ground_y(x, z), z), fall_yaw=i * 67.0)
+            for i, (x, z) in enumerate(((0.0, 0.0), (-9.5, 4.5), (10.5, 5.2), (-3.0, 10.0), (-13.0, -10.0)))
         ]
-        self.oak_radius = oak_radius * 1.2
-
-        self.warrior_radius = warrior_radius
-        self.units = [
-            CampUnit(name=f"Warrior {i + 1}", pos=list(spawn), role="warrior", radius=warrior_radius)
-            for i, spawn in enumerate(warrior_spawns)
-        ] + [
-            CampUnit(name=f"Worker {i + 1}", pos=list(spawn), role="worker", radius=warrior_radius)
-            for i, spawn in enumerate(worker_spawns)
-        ]
-
-        self.walk_speed = walk_speed
-        self.arrival_radius = arrival_radius
-        self.sep_radius = sep_radius
-        self.sep_weight = sep_weight
-
+        self.barracks_list = [BarracksSite((5.2, ground_y(5.2, -3.5), -3.5))]
+        self.units = []
+        self.hover_mode = None
         self.selected_indices = set()
         self.selected_barracks_indices = set()
-        self.hovering_barracks = False
-        self.hover_barracks_idx = None
-        self.cursor_pos = (512.0, 512.0)
+        self.selected_tower_indices = set()
+        self.selected_tree_indices = set()
+        self.selected_camp = False
+        self.rebuild_obstacles()
+        for role, x, z in (("warrior", 3.4, 0.5), ("warrior", 2.0, 2.2), ("worker", 2.0, -2.5), ("worker", -0.4, -3.0)):
+            self._spawn(role, x, z)
 
-        obstacles = [tr.obstacle for tr in self.trees if tr.visible] + [
-            b.obstacle for b in self.barracks_list if b.visible
-        ]
-        self.base_flow_template = FlowField(
-            size=terrain_size,
-            divisions=terrain_divisions,
-            water_center=water_center,
-            water_rx=water_rx,
-            water_rz=water_rz,
-            obstacles=obstacles,
-        )
-
+    # scene_helpers uses this name; keeping ONE set fixes orders ignoring the selection.
     @property
-    def oak_origin(self):
-        for tr in self.trees:
-            if tr.visible:
-                return tr.origin
-        return self.trees[0].origin if self.trees else (0.0, 0.0, 0.0)
+    def selected_unit_indices(self):
+        return self.selected_indices
 
+    @selected_unit_indices.setter
+    def selected_unit_indices(self, value):
+        self.selected_indices = set(value)
+
+    # ---------- queries ----------
     @property
-    def oak_center(self):
-        ox, _, oz = self.oak_origin
-        return (ox, 1.6, oz)
-
-    @property
-    def barracks_origin(self):
-        b = self.primary_barracks()
-        return b.origin if b else (5.2, 0.0, -3.5)
-
-    @property
-    def barracks_state(self):
-        if not self.barracks_list:
-            return "none"
-        if any(b.state == "under_construction" for b in self.barracks_list):
-            return "under_construction"
-        if any(b.visible for b in self.barracks_list):
-            return "built"
-        return "destroyed"
-
-    @property
-    def barracks_hp(self):
-        b = self.primary_barracks()
-        return b.hp if b else 0.0
-
-    @property
-    def barracks_max_hp(self):
-        return self._barracks_max_hp
-
-    @barracks_max_hp.setter
-    def barracks_max_hp(self, value):
-        self._barracks_max_hp = value
-
-    @property
-    def has_selection(self):
-        return len(self.selected_indices) > 0 or len(self.selected_barracks_indices) > 0
-
-    @property
-    def has_selected_workers(self):
-        return any(self.units[i].role == "worker" for i in self.selected_indices)
-
-    @property
-    def has_selected_warriors(self):
-        return any(self.units[i].role == "warrior" for i in self.selected_indices)
-
-    @property
-    def has_selected_barracks(self):
-        return any(
-            0 <= i < len(self.barracks_list) and self.barracks_list[i].visible
-            for i in self.selected_barracks_indices
-        )
+    def selected_units(self):
+        return [self.units[i] for i in sorted(self.selected_indices) if i < len(self.units)]
 
     @property
     def selected_worker_count(self):
-        return sum(1 for i in self.selected_indices if self.units[i].role == "worker")
+        return sum(u.role == "worker" for u in self.selected_units)
 
     @property
     def selected_barracks_count(self):
-        return sum(
-            1
-            for i in self.selected_barracks_indices
-            if 0 <= i < len(self.barracks_list) and self.barracks_list[i].visible
-        )
+        return sum(self.barracks_list[i].state == "built" for i in self.selected_barracks_indices)
 
     @property
     def worker_count(self):
-        return sum(1 for u in self.units if u.role == "worker")
+        return sum(u.role == "worker" and u.alive for u in self.units)
 
     @property
     def warrior_count(self):
-        return sum(1 for u in self.units if u.role == "warrior")
+        return sum(u.role == "warrior" and u.alive for u in self.units)
 
     @property
-    def barracks_burning(self):
-        return any(b.burning for b in self.barracks_list)
-
-    @property
-    def barracks_destroyed(self):
-        return not any(b.visible for b in self.barracks_list)
-
-    @property
-    def barracks_visible(self):
-        return any(b.visible for b in self.barracks_list)
-
-    def primary_barracks(self):
-        for i in sorted(self.selected_barracks_indices):
-            if 0 <= i < len(self.barracks_list) and self.barracks_list[i].visible:
-                return self.barracks_list[i]
-        for b in reversed(self.barracks_list):
-            if b.visible:
-                return b
-        return self.barracks_list[-1] if self.barracks_list else None
-
-    def _rebuild_obstacles(self):
-        self.base_flow_template.obstacles = [tr.obstacle for tr in self.trees if tr.visible] + [
-            b.obstacle for b in self.barracks_list if b.visible
-        ]
-        self.base_flow_template.rebuild_blocked_mask()
-
-    def adjust_wood_target(self, delta):
-        self.wood_target = max(25, min(500, self.wood_target + delta))
-
-    def add_wood(self, amount):
-        self.wood = max(0, int(self.wood + amount))
-
-    def chop_tree_wood(self, tree_idx, amount):
-        if tree_idx is None or not (0 <= tree_idx < len(self.trees)):
-            return 0
-        tr = self.trees[tree_idx]
-        if tr.destroyed or tr.breaking or tr.wood_remaining <= 0:
-            return 0
-        taken = min(tr.wood_remaining, int(amount))
-        tr.wood_remaining -= taken
-        self.wood += taken
-        if tr.wood_remaining <= 0:
-            tr.breaking = True
-            tr.break_time = 0.0
-            print(f"{tr.name} chopped down — breaking!")
-            self._rebuild_obstacles()
-            for u in self.units:
-                if u.task == "chop_tree" and u.target_tree_idx == tree_idx:
-                    u.task = "idle"
-                    u.gather_active = False
-                    u.target_tree_idx = None
-        return taken
-
-    def update_trees(self, dt):
-        progress = [0.0] * len(self.trees)
-        for i, tr in enumerate(self.trees):
-            progress[i] = tr.update_break(dt)
-        return progress
-
-    def reset_barracks_health(self):
-        for b in self.barracks_list:
-            b.hp = b.max_hp
-            b.state = "built"
-        self._rebuild_obstacles()
-
-    def apply_barracks_damage(self, barracks_idx, amount):
-        if barracks_idx is None or not (0 <= barracks_idx < len(self.barracks_list)):
-            return
-        b = self.barracks_list[barracks_idx]
-        if not b.visible or b.state == "destroyed":
-            return
-        was_burning = b.burning
-        b.hp = max(0.0, b.hp - amount)
-        if not was_burning and b.burning:
-            print(f"Barracks #{barracks_idx + 1} caught fire! HP: {b.hp:.0f}/{b.max_hp:.0f}")
-        if b.hp <= 0.0:
-            b.state = "destroyed"
-            self.selected_barracks_indices.discard(barracks_idx)
-            print(f"Barracks #{barracks_idx + 1} destroyed!")
-            self._rebuild_obstacles()
-            for u in self.units:
-                if u.task == "attack_barracks" and u.target_barracks_idx == barracks_idx:
-                    u.task = "idle"
-                    u.target_barracks_idx = None
-
-    def apply_barracks_construction(self, barracks_idx, amount):
-        if barracks_idx is None or not (0 <= barracks_idx < len(self.barracks_list)):
-            return
-        b = self.barracks_list[barracks_idx]
-        if b.state != "under_construction":
-            return
-        b.hp = min(b.max_hp, b.hp + amount)
-        if b.hp >= b.max_hp:
-            b.state = "built"
-            print(f"Barracks #{barracks_idx + 1} construction complete!")
-            for u in self.units:
-                if u.task == "build_barracks" and u.target_barracks_idx == barracks_idx:
-                    u.task = "idle"
-                    u.gather_active = False
-                    u.target_barracks_idx = None
-
-    def can_place_barracks_at(self, x, z):
-        half = self.base_flow_template.half - self.barracks_radius * 0.6
-        if abs(x) > half or abs(z) > half:
-            return False
-        t = self.base_flow_template
-        if is_water_cell(x, z, t.water_center, t.water_rx * 1.25, t.water_rz * 1.25):
-            return False
-        for tr in self.trees:
-            if tr.visible:
-                if math.hypot(x - tr.origin[0], z - tr.origin[2]) < tr.radius + self.barracks_radius * 0.75:
-                    return False
-        for b in self.barracks_list:
-            if b.visible:
-                if math.hypot(x - b.origin[0], z - b.origin[2]) < self.barracks_radius * 1.65:
-                    return False
-        return True
-
-    def place_barracks_at(self, x, z, pay_wood=True, start_under_construction=True):
-        if not self.can_place_barracks_at(x, z):
-            return False
-        if pay_wood:
-            if self.wood < self.BARRACKS_COST:
-                return False
-            self.wood -= self.BARRACKS_COST
-        site = BarracksSite(
-            origin=(float(x), 0.0, float(z)),
-            radius=self.barracks_radius,
-            max_hp=self.barracks_max_hp,
-            hp=20.0 if start_under_construction else self.barracks_max_hp,
-            fire_ratio=self.barracks_fire_ratio,
-            state="under_construction" if start_under_construction else "built",
+    def has_selection(self):
+        return bool(
+            self.selected_indices or self.selected_barracks_indices or self.selected_tower_indices
+            or self.selected_tree_indices or self.selected_camp
         )
-        self.barracks_list.append(site)
-        new_idx = len(self.barracks_list) - 1
-        self._rebuild_obstacles()
-        if start_under_construction:
-            self.dispatch_workers_to_build(barracks_idx=new_idx, selected_only=True)
-        return True
 
-    def _selected_worker_indices(self):
-        return [i for i in sorted(self.selected_indices) if self.units[i].role == "worker"]
+    # ---------- world ----------
+    def rebuild_obstacles(self):
+        obstacles = [(CAMP_ORIGIN[0], CAMP_ORIGIN[2], CAMP_OBSTACLE_RADIUS + 0.2)]
+        obstacles += [(b.origin[0], b.origin[2], b.radius + 0.1) for b in self.barracks_list if b.visible]
+        obstacles += [(t.origin[0], t.origin[2], t.radius) for t in self.towers]
+        obstacles += [(t.origin[0], t.origin[2], 0.9) for t in self.trees if t.visible]
+        # Water cells are (x0, x1, z0, z1, cx, cz): pass the centres.
+        self.nav.rebuild_obstacles(obstacles, water_cells=[(c[4], c[5]) for c in self.water_cells])
 
-    def dispatch_workers_to_build(self, barracks_idx=None, selected_only=True):
-        workers = self._selected_worker_indices() if selected_only else [
-            i for i, u in enumerate(self.units) if u.role == "worker"
-        ]
-        if not workers:
-            return False
-        if barracks_idx is None:
-            for i in sorted(self.selected_barracks_indices):
-                if 0 <= i < len(self.barracks_list) and self.barracks_list[i].visible:
-                    barracks_idx = i
-                    break
-        if barracks_idx is None:
-            for i in range(len(self.barracks_list) - 1, -1, -1):
-                if self.barracks_list[i].state == "under_construction":
-                    barracks_idx = i
-                    break
-        if barracks_idx is None:
-            barracks_idx = next((i for i, b in enumerate(self.barracks_list) if b.visible), None)
-        if barracks_idx is None:
-            return False
-        site = self.barracks_list[barracks_idx]
-        anchor = (site.origin[0], site.origin[2])
-        slots = self._compute_distinct_slots(workers, anchor, orbit_radius=self.barracks_stop_dist)
-        for idx, slot in zip(workers, slots):
-            u = self.units[idx]
-            u.move_target = slot
-            u.flow_field = self._make_flow_for_slot(slot)
-            u.task = "build_barracks"
-            u.target_barracks_idx = barracks_idx
-            u.stall_time = 0.0
-        return True
-
-    def nearest_tree_index(self, x, z):
-        best_i = None
-        best_d = float("inf")
-        for i, tr in enumerate(self.trees):
-            if tr.destroyed or tr.breaking or tr.wood_remaining <= 0:
-                continue
-            d = math.hypot(x - tr.origin[0], z - tr.origin[2])
-            if d < best_d:
-                best_d = d
-                best_i = i
-        return best_i
-
-    def dispatch_workers_to_chop(self, tree_idx=None, selected_only=True):
-        workers = self._selected_worker_indices() if selected_only else [
-            i for i, u in enumerate(self.units) if u.role == "worker"
-        ]
-        if not workers:
-            return False
-        if tree_idx is None or not (0 <= tree_idx < len(self.trees)) or not self.trees[tree_idx].visible:
-            cx = sum(self.units[i].pos[0] for i in workers) / len(workers)
-            cz = sum(self.units[i].pos[2] for i in workers) / len(workers)
-            tree_idx = self.nearest_tree_index(cx, cz)
-        if tree_idx is None:
-            return False
-        tr = self.trees[tree_idx]
-        anchor = (tr.origin[0], tr.origin[2])
-        slots = self._compute_distinct_slots(workers, anchor, orbit_radius=tr.radius + 1.15)
-        for idx, slot in zip(workers, slots):
-            u = self.units[idx]
-            u.move_target = slot
-            u.flow_field = self._make_flow_for_slot(slot)
-            u.task = "chop_tree"
-            u.target_tree_idx = tree_idx
-            u.stall_time = 0.0
-        return True
+    def _spawn(self, role, x, z, team="player"):
+        x, z = self.nav.nearest_walkable_world(x, z, reserved=[(u.pos[0], u.pos[2]) for u in self.units])
+        self.name_counts[role] = self.name_counts.get(role, 0) + 1
+        unit = CampUnit(f"{role.title()} {self.name_counts[role]}", [x, ground_y(x, z) + 1.0, z], role, team)
+        (self.enemies if team == "enemy" else self.units).append(unit)
+        return unit
 
     def train_unit(self, role):
-        if role == "warrior" and not self.has_selected_barracks:
-            return False
         cost = self.WORKER_COST if role == "worker" else self.WARRIOR_COST
-        if self.wood < cost:
+        if len(self.units) >= POPULATION_CAP:
+            print("Population limit reached.")
             return False
+        if self.wood < cost:
+            print(f"Need {cost} wood.")
+            return False
+        if role == "warrior":
+            sites = [self.barracks_list[i] for i in sorted(self.selected_barracks_indices)
+                     if self.barracks_list[i].state == "built"]
+            if not sites:
+                print("Select a finished barracks first.")
+                return False
+            x, z = sites[0].origin[0], sites[0].origin[2] + 3.6
+        else:
+            x, z = CAMP_ORIGIN[0] - 3.8, CAMP_ORIGIN[2] + 2.0
         self.wood -= cost
-        b = self.primary_barracks()
-        bx, _, bz = b.origin if b else self.oak_origin
-        offset = (len(self.units) % 5) * 1.15 - 2.3
-        spawn = [bx + offset, 1.00, bz + self.barracks_stop_dist + 0.8]
-        count = sum(1 for u in self.units if u.role == role) + 1
-        label = "Worker" if role == "worker" else "Warrior"
-        self.units.append(CampUnit(name=f"{label} {count}", pos=spawn, role=role, radius=self.warrior_radius))
+        self._spawn(role, x, z)
         return True
 
-    def is_selected(self, idx):
-        return idx in self.selected_indices
+    def can_place(self, x, z, radius):
+        if abs(x) > 18.0 or abs(z) > 18.0 or is_water_cell(x, z, rx=4.5, rz=3.7):
+            return False
+        if math.hypot(x - CAMP_ORIGIN[0], z - CAMP_ORIGIN[2]) < CAMP_OBSTACLE_RADIUS + radius + 0.4:
+            return False
+        others = [(b.origin, b.radius) for b in self.barracks_list if b.visible]
+        others += [(t.origin, t.radius) for t in self.towers]
+        others += [(t.origin, t.radius) for t in self.trees if t.visible]
+        return all(flat_dist((x, z), o) >= radius + r + 0.3 for o, r in others)
 
-    def is_barracks_selected(self, idx):
-        return idx in self.selected_barracks_indices
-
-    def clear_orders(self):
-        self.selected_indices.clear()
-        self.selected_barracks_indices.clear()
-        for u in self.units:
-            u.move_target = None
-            u.flow_field = None
-            u.task = "idle"
-            u.target_tree_idx = None
-            u.target_barracks_idx = None
-            u.stall_time = 0.0
-
-    def trigger_action_selected(self):
-        for idx in self.selected_indices:
-            u = self.units[idx]
-            if u.role == "warrior":
-                u.trigger_attack()
-            else:
-                u.trigger_gather()
-
-    def trigger_attack_selected(self):
-        self.trigger_action_selected()
-
-    def pick_barracks(self, cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos):
-        origin, ray_dir = ray_from_screen(cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos)
-        best_i = None
-        best_t = float("inf")
-        for i, b in enumerate(self.barracks_list):
-            if not b.visible:
-                continue
-            t = intersect_ray_sphere(origin, ray_dir, b.center, b.radius)
-            if t is not None and t < best_t:
-                best_t = t
-                best_i = i
-        return best_i
-
-    def hits_barracks(self, cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos):
-        return self.pick_barracks(cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos) is not None
-
-    def pick_tree(self, cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos):
-        origin, ray_dir = ray_from_screen(cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos)
-        best_i = None
-        best_t = float("inf")
-        for i, tr in enumerate(self.trees):
-            if not tr.visible or tr.breaking:
-                continue
-            t = intersect_ray_sphere(origin, ray_dir, tr.center, tr.radius * 1.45)
-            if t is not None and t < best_t:
-                best_t = t
-                best_i = i
-        return best_i
-
-    def hits_oak(self, cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos):
-        return self.pick_tree(cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos) is not None
-
-    def pick_inspect_target(self, cam_pos, yaw_deg, pitch_deg, win_size):
-        xpos, ypos = self.cursor_pos
-        origin, ray_dir = ray_from_screen(cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos)
-
-        best = None
-        best_t = float("inf")
-
-        for i, u in enumerate(self.units):
-            t = intersect_ray_sphere(origin, ray_dir, u.center, u.radius)
-            if t is not None and t < best_t:
-                best_t = t
-                best = ("unit", i)
-
-        for i, b in enumerate(self.barracks_list):
-            if not b.visible:
-                continue
-            t = intersect_ray_sphere(origin, ray_dir, b.center, b.radius)
-            if t is not None and t < best_t:
-                best_t = t
-                best = ("barracks", i)
-
-        for i, tr in enumerate(self.trees):
-            if not tr.visible:
-                continue
-            t = intersect_ray_sphere(origin, ray_dir, tr.center, tr.radius * 1.35)
-            if t is not None and t < best_t:
-                best_t = t
-                best = ("oak", i)
-
-        return best
-
-    def pick_warrior(self, cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos, additive=False):
-        origin, ray_dir = ray_from_screen(cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos)
-        best_unit = None
-        best_t = float("inf")
-        for i, u in enumerate(self.units):
-            hit = intersect_ray_sphere(origin, ray_dir, u.center, u.radius)
-            if hit is not None and hit < best_t:
-                best_t = hit
-                best_unit = i
-
-        best_barracks = None
-        best_bt = float("inf")
-        for i, b in enumerate(self.barracks_list):
-            if not b.visible:
-                continue
-            hit = intersect_ray_sphere(origin, ray_dir, b.center, b.radius)
-            if hit is not None and hit < best_bt:
-                best_bt = hit
-                best_barracks = i
-
-        if best_unit is not None and best_t <= best_bt:
-            if additive:
-                if best_unit in self.selected_indices:
-                    self.selected_indices.remove(best_unit)
-                else:
-                    self.selected_indices.add(best_unit)
-            else:
-                self.selected_indices = {best_unit}
-                self.selected_barracks_indices.clear()
-        elif best_barracks is not None:
-            if additive:
-                if best_barracks in self.selected_barracks_indices:
-                    self.selected_barracks_indices.remove(best_barracks)
-                else:
-                    self.selected_barracks_indices.add(best_barracks)
-            else:
-                self.selected_barracks_indices = {best_barracks}
-                self.selected_indices.clear()
-        elif not additive:
-            self.selected_indices.clear()
-            self.selected_barracks_indices.clear()
-        return list(self.selected_indices)
-
-    def select_units_in_box(self, cam_pos, yaw_deg, pitch_deg, win_size, x0, y0, x1, y1, additive=False):
-        left, right = min(x0, x1), max(x0, x1)
-        top, bottom = min(y0, y1), max(y0, y1)
-
-        matched_units = set()
-        for i, u in enumerate(self.units):
-            anchors = (
-                (u.pos[0], u.pos[1] - 0.85, u.pos[2]),
-                u.center,
-                (u.pos[0], u.pos[1] + 0.95, u.pos[2]),
-            )
-            for pt in anchors:
-                scr = project_to_screen(cam_pos, yaw_deg, pitch_deg, win_size, pt)
-                if scr is not None and left <= scr[0] <= right and top <= scr[1] <= bottom:
-                    matched_units.add(i)
-                    break
-
-        matched_barracks = set()
-        for i, b in enumerate(self.barracks_list):
-            if not b.visible:
-                continue
-            scr = project_to_screen(cam_pos, yaw_deg, pitch_deg, win_size, b.center)
-            if scr is not None and left <= scr[0] <= right and top <= scr[1] <= bottom:
-                matched_barracks.add(i)
-
-        if additive:
-            self.selected_indices |= matched_units
-            self.selected_barracks_indices |= matched_barracks
+    def place_structure(self, kind, x, z):
+        cost = self.BARRACKS_COST if kind == "barracks" else self.TOWER_COST
+        radius = self.barracks_radius if kind == "barracks" else 1.25
+        builders = [u for u in self.selected_units if u.role == "worker"]
+        if not builders or self.wood < cost or not self.can_place(x, z, radius):
+            return False
+        self.wood -= cost
+        origin = (x, ground_y(x, z), z)
+        if kind == "barracks":
+            site = BarracksSite(origin, hp=20.0, state="under_construction")
+            self.barracks_list.append(site)
         else:
-            self.selected_indices = matched_units
-            self.selected_barracks_indices = matched_barracks
-        return list(self.selected_indices)
+            self.towers.append(GuardTower(origin))
+        self.rebuild_obstacles()
+        if kind == "barracks":
+            self._order_group(builders, "build", (x, z), site, 3.4)
+        return True
 
-    def _make_flow_for_slot(self, slot_xz):
-        t = self.base_flow_template
-        ff = FlowField(t.size, t.divisions, t.water_center, t.water_rx, t.water_rz, t.obstacles)
-        ff.compute(slot_xz)
-        return ff
+    # ---------- orders ----------
+    def _order_group(self, units, task, anchor, target=None, orbit=None):
+        reserved = []
+        for i, u in enumerate(units):
+            angle = 2.0 * math.pi * i / max(1, len(units))
+            if orbit is not None:
+                # Start on the side the unit is already on, so groups don't circle the target.
+                angle = math.atan2(u.pos[2] - anchor[1], u.pos[0] - anchor[0])
+            r = orbit if orbit is not None else (0.0 if len(units) == 1 else 1.3)
+            goal = self.nav.nearest_walkable_world(
+                anchor[0] + math.cos(angle) * r, anchor[1] + math.sin(angle) * r,
+                reserved=reserved, min_sep=1.1)
+            reserved.append(goal)
+            u.order(task, goal, target)
 
-    def _compute_distinct_slots(self, selected_indices, anchor_xz, orbit_radius=None):
-        n = len(selected_indices)
-        reserved, slots = [], []
+    def dispatch_workers_to_build(self):
+        workers = [u for u in self.selected_units if u.role == "worker"]
+        sites = [b for b in self.barracks_list
+                 if b.visible and (b.state == "under_construction" or b.hp < b.max_hp)]
+        if not workers or not sites:
+            print("Select workers; there must be an unfinished or damaged barracks.")
+            return False
+        self._order_group(workers, "build", (sites[-1].origin[0], sites[-1].origin[2]), sites[-1], 3.4)
+        return True
 
-        if orbit_radius is not None:
-            ax, az = anchor_xz
-            for i in range(n):
-                ang = (2.0 * PI * i / max(1, n)) + 0.35
-                raw = (ax + math.cos(ang) * orbit_radius, az + math.sin(ang) * orbit_radius)
-                slot = self.base_flow_template.nearest_walkable_world(raw[0], raw[1], reserved=reserved, min_slot_sep=1.35)
-                reserved.append(slot)
-                slots.append(slot)
-            return slots
+    def _nearest_tree(self, pos):
+        trees = [t for t in self.trees if t.choppable]
+        return min(trees, key=lambda t: flat_dist(pos, t.origin), default=None)
 
-        cx = sum(self.units[i].pos[0] for i in selected_indices) / n
-        cz = sum(self.units[i].pos[2] for i in selected_indices) / n
-        fdx, fdz = anchor_xz[0] - cx, anchor_xz[1] - cz
-        mag = math.hypot(fdx, fdz)
-        fx, fz = (fdx / mag, fdz / mag) if mag > 1e-4 else (0.0, 1.0)
-        rx, rz = -fz, fx
+    def dispatch_workers_to_chop(self, tree=None):
+        workers = [u for u in self.selected_units if u.role == "worker"]
+        if not workers:
+            return False
+        tree = tree or self._nearest_tree(workers[0].pos)
+        if tree is None:
+            return False
+        self._order_group(workers, "chop", (tree.origin[0], tree.origin[2]), tree, 2.2)
+        return True
 
-        for i in range(n):
-            centered = i - (n - 1) * 0.5
-            raw = (anchor_xz[0] + rx * centered * 1.65, anchor_xz[1] + rz * centered * 1.65)
-            slot = self.base_flow_template.nearest_walkable_world(raw[0], raw[1], reserved=reserved, min_slot_sep=1.45)
-            reserved.append(slot)
-            slots.append(slot)
-        return slots
+    def stop_selected(self):
+        for u in self.selected_units:
+            u.order("idle")
 
-    def command_right_click(self, cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos):
-        if not self.selected_indices:
+    def _pick(self, ray, items, radius):
+        hits = [(intersect_ray_sphere(ray[0], ray[1], it.center, radius), it) for it in items]
+        hits = [h for h in hits if h[0] is not None]
+        return min(hits, key=lambda h: h[0])[1] if hits else None
+
+    def command_right_click(self, cam_pos, yaw, pitch, win_size, xpos, ypos):
+        units = self.selected_units
+        if not units:
             return None
-        selected = sorted(self.selected_indices)
+        ray = ray_from_screen(cam_pos, yaw, pitch, win_size, xpos, ypos)
+        workers = [u for u in units if u.role == "worker"]
+        fighters = [u for u in units if u.role == "warrior"]
 
-        b_idx = self.pick_barracks(cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos)
-        if b_idx is not None:
-            site = self.barracks_list[b_idx]
-            anchor = (site.origin[0], site.origin[2])
-            slots = self._compute_distinct_slots(selected, anchor, orbit_radius=self.barracks_stop_dist)
-            for idx, slot in zip(selected, slots):
-                u = self.units[idx]
-                u.move_target = slot
-                u.flow_field = self._make_flow_for_slot(slot)
-                u.target_barracks_idx = b_idx
-                u.task = "build_barracks" if (u.role == "worker" and site.state == "under_construction") else (
-                    "attack_barracks" if u.role == "warrior" else "move"
-                )
-                u.stall_time = 0.0
-            return "build_barracks" if site.state == "under_construction" else "attack_barracks"
-
-        t_idx = self.pick_tree(cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos)
-        if t_idx is not None:
-            tr = self.trees[t_idx]
-            anchor = (tr.origin[0], tr.origin[2])
-            slots = self._compute_distinct_slots(selected, anchor, orbit_radius=tr.radius + 1.15)
-            for idx, slot in zip(selected, slots):
-                u = self.units[idx]
-                u.move_target = slot
-                u.flow_field = self._make_flow_for_slot(slot)
-                u.target_tree_idx = t_idx
-                u.task = "chop_tree" if u.role == "worker" else "move"
-                u.stall_time = 0.0
-            return "chop_tree"
-
-        origin, ray_dir = ray_from_screen(cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos)
-        hit_xz = intersect_ray_terrain_y0(origin, ray_dir)
-        if hit_xz is None:
+        enemy = self._pick(ray, [e for e in self.enemies if e.alive], 1.1)
+        if enemy and fighters:
+            for u in fighters:
+                u.order("attack", target=enemy)
+            return "attack"
+        site = self._pick(ray, [b for b in self.barracks_list if b.visible], 2.4)
+        if site and workers and site.hp < site.max_hp:
+            self._order_group(workers, "build", (site.origin[0], site.origin[2]), site, 3.4)
+            return "build"
+        tree = self._pick(ray, [t for t in self.trees if t.choppable], 1.7)
+        if tree and workers:
+            self._order_group(workers, "chop", (tree.origin[0], tree.origin[2]), tree, 2.2)
+            return "chop"
+        hit = intersect_ray_terrain(*ray)
+        if hit is None:
             return None
-
-        slots = self._compute_distinct_slots(selected, hit_xz, orbit_radius=None)
-        for idx, slot in zip(selected, slots):
-            u = self.units[idx]
-            u.move_target = slot
-            u.flow_field = self._make_flow_for_slot(slot)
-            u.task = "move"
-            u.stall_time = 0.0
+        self._order_group(units, "move", hit)
         return "move"
 
-    def update_hover(self, mouse_captured, cam_pos, yaw_deg, pitch_deg, win_size):
-        if mouse_captured or not self.has_selected_warriors or self.barracks_destroyed:
-            self.hovering_barracks = False
-            self.hover_barracks_idx = None
+    def update_hover(self, disabled, cam_pos, yaw, pitch, win_size):
+        self.hover_mode = None
+        if disabled or not self.selected_indices:
+            return
+        ray = ray_from_screen(cam_pos, yaw, pitch, win_size, *self.cursor_pos)
+        roles = {u.role for u in self.selected_units}
+        site = self._pick(ray, [b for b in self.barracks_list if b.visible], 2.4)
+        if "warrior" in roles and self._pick(ray, [e for e in self.enemies if e.alive], 1.1):
+            self.hover_mode = "attack"
+        elif "worker" in roles and site and site.hp < site.max_hp:
+            self.hover_mode = "build"
+        elif "worker" in roles and self._pick(ray, [t for t in self.trees if t.choppable], 1.7):
+            self.hover_mode = "chop"
+
+    def inspect_lines(self, cam_pos, yaw, pitch, win_size):
+        ray = ray_from_screen(cam_pos, yaw, pitch, win_size, *self.cursor_pos)
+        u = self._pick(ray, [u for u in self.units + self.enemies if u.alive], 0.9)
+        if u:
+            return [u.name, f"hp: {math.ceil(u.hp)}/{int(u.max_hp)}", f"task: {u.task}"]
+        b = self._pick(ray, [b for b in self.barracks_list if b.visible], 2.2)
+        if b:
+            return ["barracks", f"hp: {int(b.hp)}/{int(b.max_hp)}", b.state.replace("_", " ")]
+        t = self._pick(ray, [t for t in self.trees if t.visible], 1.5)
+        if t:
+            return [t.name, f"wood: {t.wood_remaining}/{t.max_wood}", "rmb: chop"]
+        return None
+
+    # ---------- simulation ----------
+    def move_toward(self, u, goal, dt):
+        """Follow an A* path to goal. Returns True once there (or as close as possible)."""
+        if flat_dist(u.pos, goal) < 0.25:
+            return True
+        u.repath -= dt
+        if u.repath <= 0.0 or not u.path:
+            u.path = self.nav.find_path((u.pos[0], u.pos[2]), goal)
+            u.repath = 0.8
+        while u.path and flat_dist(u.pos, u.path[0]) < 0.2:
+            u.path.pop(0)
+        if not u.path:
+            return True
+        wx, wz = u.path[0]
+        dx, dz = wx - u.pos[0], wz - u.pos[2]
+        dist = math.hypot(dx, dz)
+        step = min(dist, u.speed * dt)
+        u.pos[0] += dx / dist * step
+        u.pos[2] += dz / dist * step
+        u.yaw = math.degrees(math.atan2(dx, dz))
+        u.walk_phase += dt * 8.0
+        u.moving = True
+        return False
+
+    def swing(self, u, dt, on_hit):
+        """Advance one work/attack cycle; on_hit fires once, halfway through."""
+        u.acting = True
+        u.action += dt
+        if not u.hit_done and u.action >= u.period * 0.5:
+            u.hit_done = True
+            on_hit()
+        if u.action >= u.period:
+            u.action, u.hit_done = 0.0, False
+
+    def face(self, u, x, z):
+        u.yaw = math.degrees(math.atan2(x - u.pos[0], z - u.pos[2]))
+
+    def damage(self, target, amount):
+        if target == "camp":
+            self.camp_hp = max(0.0, self.camp_hp - amount)
+        elif isinstance(target, BarracksSite):
+            target.hp = max(0.0, target.hp - amount)
+            if target.hp <= 0.0 and target.visible:
+                target.state = "destroyed"
+                self.rebuild_obstacles()
         else:
-            xpos, ypos = self.cursor_pos
-            b_idx = self.pick_barracks(cam_pos, yaw_deg, pitch_deg, win_size, xpos, ypos)
-            self.hover_barracks_idx = b_idx
-            self.hovering_barracks = b_idx is not None
+            target.hp = max(0.0, target.hp - amount)
 
-    def _resolve_obstacles(self, u):
-        ff = u.flow_field or self.base_flow_template
-        for ox, oz, r in ff.obstacles:
-            min_dist = r + 0.55
-            dx, dz = u.pos[0] - ox, u.pos[2] - oz
-            d = math.hypot(dx, dz)
-            if 1e-5 < d < min_dist:
-                u.pos[0] += (dx / d) * (min_dist - d)
-                u.pos[2] += (dz / d) * (min_dist - d)
+    def _chop(self, u, tree):
+        taken = min(tree.wood_remaining, 8)
+        tree.wood_remaining -= taken
+        self.wood += taken
+        if tree.wood_remaining <= 0:
+            tree.breaking, tree.timer = True, 0.0
 
-        cx, cz = ff.water_center
-        rx, rz = ff.water_rx * 1.14, ff.water_rz * 1.14
-        nx, nz = (u.pos[0] - cx) / rx, (u.pos[2] - cz) / rz
-        norm_d = math.hypot(nx, nz)
-        if 1e-5 < norm_d < 1.0:
-            scale = 1.0 / norm_d
-            u.pos[0] = cx + nx * scale * rx
-            u.pos[2] = cz + nz * scale * rz
-
-    def _face_and_work(self, u):
-        if u.role == "warrior" and u.task == "attack_barracks":
-            idx = u.target_barracks_idx
-            if idx is None or not (0 <= idx < len(self.barracks_list)) or not self.barracks_list[idx].visible:
-                idx = next((i for i, b in enumerate(self.barracks_list) if b.visible), None)
-                u.target_barracks_idx = idx
-            if idx is not None:
-                b = self.barracks_list[idx]
-                bdx, bdz = b.origin[0] - u.pos[0], b.origin[2] - u.pos[2]
-                u.yaw = math.degrees(math.atan2(bdx, bdz))
-                u.trigger_attack()
-        elif u.role == "worker" and u.task == "chop_tree":
-            idx = u.target_tree_idx
-            if idx is None or not (0 <= idx < len(self.trees)) or self.trees[idx].destroyed or self.trees[idx].breaking:
-                idx = self.nearest_tree_index(u.pos[0], u.pos[2])
-                u.target_tree_idx = idx
-            if idx is not None:
-                tr = self.trees[idx]
-                odx, odz = tr.origin[0] - u.pos[0], tr.origin[2] - u.pos[2]
-                u.yaw = math.degrees(math.atan2(odx, odz))
-                u.trigger_gather()
-        elif u.role == "worker" and u.task == "build_barracks":
-            idx = u.target_barracks_idx
-            if idx is None or not (0 <= idx < len(self.barracks_list)) or not self.barracks_list[idx].visible:
+    def _update_worker(self, u, dt):
+        if u.task == "chop":
+            if not (u.target and u.target.choppable):
+                tree = self._nearest_tree(u.pos)
+                if tree is None:
+                    u.order("idle")
+                else:
+                    self._order_group([u], "chop", (tree.origin[0], tree.origin[2]), tree, 2.2)
                 return
-            b = self.barracks_list[idx]
-            bdx, bdz = b.origin[0] - u.pos[0], b.origin[2] - u.pos[2]
-            u.yaw = math.degrees(math.atan2(bdx, bdz))
-            u.trigger_gather()
+            self.face(u, u.target.origin[0], u.target.origin[2])
+            self.swing(u, dt, lambda: self._chop(u, u.target))
+        elif u.task == "build":
+            site = u.target
+            if not site.visible or (site.state == "built" and site.hp >= site.max_hp):
+                u.order("idle")
+                return
+            self.face(u, site.origin[0], site.origin[2])
+            self.swing(u, dt, lambda: None)
+            site.hp = min(site.max_hp, site.hp + 26.0 * dt)
+            if site.hp >= site.max_hp:
+                site.state = "built"
 
-    def _finish_arrival(self, u):
-        if u.move_target is not None:
-            u.pos[0], u.pos[2] = u.move_target
-        u.move_target = None
-        u.flow_field = None
-        u.stall_time = 0.0
-        self._face_and_work(u)
+    def _update_warrior(self, u, dt):
+        foe = u.target if u.task == "attack" else None
+        if foe is None or not foe.alive:
+            if u.task == "move":
+                return
+            near = [e for e in self.enemies if e.alive and flat_dist(u.pos, e.pos) < 8.0]
+            if not near:
+                if u.task == "attack":
+                    u.order("idle")
+                return
+            foe = min(near, key=lambda e: flat_dist(u.pos, e.pos))
+            u.order("attack", target=foe)
+        if flat_dist(u.pos, foe.pos) > 1.5:
+            u.acting, u.action = False, 0.0
+            self.move_toward(u, (foe.pos[0], foe.pos[2]), dt)
+        else:
+            self.face(u, foe.pos[0], foe.pos[2])
+            self.swing(u, dt, lambda: self.damage(foe, u.damage))
 
-    def update_movement(self, dt):
-        moving_flags = [False] * len(self.units)
-
-        for i, u in enumerate(self.units):
-            self._resolve_obstacles(u)
-
-            if u.move_target is None:
-                u.stall_time = 0.0
-                if not u.attack_active and not u.gather_active:
-                    self._face_and_work(u)
-                continue
-
-            tx, tz = u.move_target
-            dx, dz = tx - u.pos[0], tz - u.pos[2]
-            dist = math.hypot(dx, dz)
-
-            if dist <= self.arrival_radius:
-                self._finish_arrival(u)
-                continue
-
-            ff = u.flow_field or self.base_flow_template
-            fx, fz = ff.sample(u.pos[0], u.pos[2])
-
-            if dist < 1.2 or (abs(fx) < 1e-4 and abs(fz) < 1e-4):
-                base_x, base_z = dx / dist, dz / dist
+    def update_units(self, dt):
+        for u in self.units:
+            u.moving = False
+            if u.goal is not None:
+                if self.move_toward(u, u.goal, dt):
+                    u.goal = None
+                    if u.task == "move":
+                        u.task = "idle"
+            elif u.role == "warrior":
+                self._update_warrior(u, dt)
             else:
-                pull = min(0.55, 1.4 / max(0.6, dist))
-                bx = fx * (1.0 - pull) + (dx / dist) * pull
-                bz = fz * (1.0 - pull) + (dz / dist) * pull
-                mag = math.hypot(bx, bz)
-                base_x, base_z = (bx / mag, bz / mag) if mag > 1e-4 else (dx / dist, dz / dist)
+                self._update_worker(u, dt)
 
-            sep_scale = min(1.0, max(0.0, (dist - 0.35) / 1.15))
-            sep_x = sep_z = 0.0
-            for j, other in enumerate(self.units):
-                if i == j:
-                    continue
-                odx, odz = u.pos[0] - other.pos[0], u.pos[2] - other.pos[2]
-                od = math.hypot(odx, odz)
-                if 1e-4 < od < self.sep_radius:
-                    push = (self.sep_radius - od) / self.sep_radius
-                    sep_x += (odx / od) * push
-                    sep_z += (odz / od) * push
+    def separate(self):
+        everyone = [u for u in self.units + self.enemies if u.alive]
+        for i, a in enumerate(everyone):
+            for b in everyone[i + 1:]:
+                dx, dz = b.pos[0] - a.pos[0], b.pos[2] - a.pos[2]
+                d = math.hypot(dx, dz)
+                if d < 0.8:
+                    push = (0.8 - d) * 0.5
+                    nx, nz = (dx / d, dz / d) if d > 1e-5 else (1.0, 0.0)
+                    for u, s in ((a, -push), (b, push)):
+                        x, z = u.pos[0] + nx * s, u.pos[2] + nz * s
+                        if self.nav.is_walkable_world(x, z):
+                            u.pos[0], u.pos[2] = x, z
+        for u in everyone:
+            u.pos[1] = ground_y(u.pos[0], u.pos[2]) + 1.0
 
-            dir_x = base_x + sep_x * self.sep_weight * sep_scale
-            dir_z = base_z + sep_z * self.sep_weight * sep_scale
-            mag = math.hypot(dir_x, dir_z)
-            if mag > 1e-4:
-                dir_x, dir_z = dir_x / mag, dir_z / mag
-            else:
-                dir_x, dir_z = base_x, base_z
+    def update_trees(self, dt):
+        progress = []
+        for t in self.trees:
+            if t.breaking or t.destroyed:
+                t.timer += dt
+            if t.breaking and t.timer >= t.BREAK_TIME:
+                t.breaking, t.destroyed, t.timer = False, True, 0.0
+                self.rebuild_obstacles()
+            elif t.destroyed and t.timer >= t.REGROW_TIME and self._clear_of_units(t.origin):
+                t.destroyed, t.wood_remaining = False, t.max_wood
+                self.rebuild_obstacles()
+            progress.append(min(1.0, t.timer / t.BREAK_TIME) if t.breaking else 0.0)
+        return progress
 
-            prev_x, prev_z = u.pos[0], u.pos[2]
-            step = min(dist, self.walk_speed * dt)
-            nx, nz = prev_x + dir_x * step, prev_z + dir_z * step
+    def _clear_of_units(self, origin):
+        return all(flat_dist(u.pos, origin) > 1.6 for u in self.units + self.enemies)
 
-            if not ff.is_world_blocked(nx, prev_z):
-                u.pos[0] = nx
-            if not ff.is_world_blocked(u.pos[0], nz):
-                u.pos[2] = nz
-
-            self._resolve_obstacles(u)
-
-            moved_dist = math.hypot(u.pos[0] - prev_x, u.pos[2] - prev_z)
-            u.stall_time = (u.stall_time + dt) if moved_dist < self.walk_speed * dt * 0.22 else 0.0
-
-            if u.stall_time >= 0.55:
-                u.move_target = None
-                u.flow_field = None
-                u.stall_time = 0.0
-                self._face_and_work(u)
-                continue
-
-            u.yaw = math.degrees(math.atan2(dir_x, dir_z))
-            u.walk_phase += dt * 7.5
-            moving_flags[i] = True
-
-        return moving_flags
+    def remove_dead(self, dt):
+        for u in self.units + self.enemies:
+            if not u.alive:
+                u.dead_time += dt
+                u.acting = u.moving = False
+        keep = lambda u: u.alive or u.dead_time < 1.2
+        # Selection is stored by index, so remap it when the list shrinks.
+        chosen = [u for u in self.selected_units if u.alive]
+        self.units = [u for u in self.units if keep(u)]
+        self.enemies = [e for e in self.enemies if keep(e)]
+        self.selected_indices = {i for i, u in enumerate(self.units) if u in chosen}
+        self.selected_barracks_indices = {i for i in self.selected_barracks_indices if self.barracks_list[i].visible}

@@ -6,33 +6,40 @@ import glfw
 from OpenGL.GL import *
 from PIL import Image
 
-from terrain import build_terrain_parts, build_water_vertices
-from oak import add, cross, dot, sub, unit, build_oak_tree
-from warrior import LimbPose as WarriorLimbPose, WarriorPose, build_warrior
-from worker import LimbPose as WorkerLimbPose, WorkerPose, build_worker
+from terrain import build_terrain_parts, build_water_vertices, terrain_height
+from oak import add, sub, unit, build_oak_tree
+from warrior import build_warrior
+from worker import build_worker
 from barracks import build_barracks
+from camp import CAMP_OBSTACLE_RADIUS, build_camp
+from guard_tower import GUARD_TOWER_RADIUS, build_guard_tower
+from raids import FINAL_WAVE, update_game
 from rts_ui import (
-    CampController,
-    build_ghost_marker,
-    build_selection_circle,
-    camera_basis,
-    draw_info_panel,
-    draw_selection_box,
-    draw_tooltip_attack,
-    draw_wood_menu,
-    hit_wood_menu_button,
-    intersect_ray_terrain_y0,
-    ray_from_screen,
+    CAMP_ORIGIN, CampController, build_ghost_marker, build_selection_circle, camera_basis,
+    draw_health_bars, draw_info_panel, draw_selection_box, draw_status, draw_tooltip_action,
+    draw_wood_menu, hit_wood_menu_button, intersect_ray_terrain, over_wood_menu, ray_from_screen,
+)
+from palette_and_shading import (
+    RICH_SHADER_FS,
+    RICH_SHADER_VS,
+    apply_building_trim_team_color,
+    apply_unit_dress_team_color,
+)
+from scene_helpers import (
+    build_barracks_damage_fire, clear_all_selection, dim_vertices, ease_out_cubic,
+    format_selection_log, look_at, make_tree_model_matrix, make_warrior_pose, make_worker_pose,
+    matmul, only_workers_selected, perspective, pick_single_entity_ray, project_mvp_to_screen,
+    select_in_box_mvp,
 )
 
-W = 1024
-H = 1024
+W, H = 1024, 1024
 OUTPUT = "scene.png"
 
-BARRACKS_ORIGIN = (5.2, 0.0, -3.5)
+CAMP_YAW = -28.0
 BARRACKS_YAW = -35.0
 FLY_TOGGLE_KEY = glfw.KEY_V
 BARRACKS_PLACE_KEY = glfw.KEY_B
+TOWER_PLACE_KEY = glfw.KEY_T
 MENU_TOGGLE_KEY = glfw.KEY_TAB
 BOX_SELECT_MIN_DRAG = 6.0
 
@@ -50,45 +57,13 @@ glfw.window_hint(glfw.VISIBLE, glfw.TRUE)
 glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 2)
 glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 1)
 
-window = glfw.create_window(
-    W, H,
-    "Stone Age Camp - Tab Menu, B New Barracks, RMB Chop/Build/Move, V Fly",
-    None,
-    None,
-)
+window = glfw.create_window(W, H, "Stone Age Camp - Survive 6 raids | B barracks, T tower, X stop, O pause", None, None)
 if not window:
     glfw.terminate()
     raise RuntimeError("OpenGL window creation failed")
 
 glfw.make_context_current(window)
 glfw.swap_interval(1)
-
-VS = """
-attribute vec3 position;
-attribute vec3 normal;
-attribute vec3 color;
-uniform mat4 mvp;
-uniform mat4 u_model;
-varying vec3 N;
-varying vec3 C;
-void main() {
-    gl_Position = mvp * u_model * vec4(position, 1.0);
-    N = mat3(u_model) * normal;
-    C = color;
-}
-"""
-
-FS = """
-varying vec3 N;
-varying vec3 C;
-void main() {
-    vec3 n = normalize(N);
-    vec3 lightDir = normalize(vec3(-0.5, 0.8, 0.6));
-    float diffuse = max(dot(n, lightDir), 0.0);
-    float light = 0.42 + 0.58 * diffuse;
-    gl_FragColor = vec4(C * light, 1.0);
-}
-"""
 
 
 def compile_shader(kind, source):
@@ -100,8 +75,8 @@ def compile_shader(kind, source):
     return shader
 
 
-vs = compile_shader(GL_VERTEX_SHADER, VS)
-fs = compile_shader(GL_FRAGMENT_SHADER, FS)
+vs = compile_shader(GL_VERTEX_SHADER, RICH_SHADER_VS)
+fs = compile_shader(GL_FRAGMENT_SHADER, RICH_SHADER_FS)
 program = glCreateProgram()
 glAttachShader(program, vs)
 glAttachShader(program, fs)
@@ -112,40 +87,47 @@ glDeleteShader(vs)
 glDeleteShader(fs)
 glUseProgram(program)
 
-cam_pos = [7.5, 3.8, 9.5]
-target = (0.5, 1.4, 0.0)
+cam_pos = [9.0, 14.0, 17.0]
+target = (1.0, 0.0, -1.0)
 world_up = (0.0, 1.0, 0.0)
 
 init_dir = unit(sub(target, cam_pos))
 yaw = math.degrees(math.atan2(init_dir[2], init_dir[0]))
 pitch = math.degrees(math.asin(max(-0.99, min(0.99, init_dir[1]))))
 
-move_speed = 6.0
-fly_speed = 9.0
-mouse_sensitivity = 0.14
-warp_sensitivity = 0.18
-
-flying_mode = False
-mouse_captured = False
-use_center_warp = False
-ignore_next_cursor_event = False
-last_mouse_x = None
-last_mouse_y = None
-save_requested = False
+move_speed, fly_speed = 6.0, 9.0
+mouse_sensitivity, warp_sensitivity = 0.14, 0.18
+flying_mode = mouse_captured = use_center_warp = ignore_next_cursor_event = False
+last_mouse_x = last_mouse_y = None
+save_requested = paused = False
 
 menu_open = True
-placing_barracks = False
-box_selecting = False
-box_start = (0.0, 0.0)
-box_end = (0.0, 0.0)
-box_additive = False
+placing_mode = None  # None | "barracks" | "tower"
+box_selecting = box_additive = False
+box_start = box_end = (0.0, 0.0)
+current_mvp = MAT4_IDENTITY
 
-camp = CampController(barracks_origin=BARRACKS_ORIGIN)
+camp = CampController()
+
+
+def _begin_build_mode(mode):
+    global placing_mode, box_selecting
+    if not only_workers_selected(camp):
+        print("Select ONLY worker(s) to construct buildings.")
+        return
+    cost = camp.BARRACKS_COST if mode == "barracks" else camp.TOWER_COST
+    if camp.wood < cost:
+        print(f"Need {cost} wood (have {camp.wood})")
+        return
+    placing_mode = mode
+    box_selecting = False
+    label = "barracks" if mode == "barracks" else "guard tower"
+    print(f"Place {label} ({cost} wood): LMB to build, RMB/Esc to cancel")
 
 
 def window_center(win):
-    win_w, win_h = glfw.get_window_size(win)
-    return win_w * 0.5, win_h * 0.5
+    w, h = glfw.get_window_size(win)
+    return w * 0.5, h * 0.5
 
 
 def warp_cursor_to_center(win):
@@ -179,12 +161,12 @@ def release_mouse_look(win):
 
 
 def set_flying_mode(win, enabled):
-    global flying_mode, box_selecting, placing_barracks
+    global flying_mode, box_selecting, placing_mode
     flying_mode = enabled
     if flying_mode:
         box_selecting = False
-        placing_barracks = False
-        camp.hovering_barracks = False
+        placing_mode = None
+        camp.hover_mode = None
         engage_mouse_look(win)
     else:
         release_mouse_look(win)
@@ -197,55 +179,30 @@ def apply_look_delta(dx, dy, sens):
 
 
 def handle_menu_action(action):
-    global menu_open, placing_barracks, box_selecting
+    global menu_open
     if action == "toggle_menu":
         menu_open = not menu_open
     elif action == "plan_barracks":
-        if camp.wood >= camp.BARRACKS_COST:
-            placing_barracks = True
-            box_selecting = False
-            print(f"Place new barracks ({camp.BARRACKS_COST} wood): LMB to build, RMB/Esc to cancel")
-        else:
-            print(f"Need {camp.BARRACKS_COST} wood (have {camp.wood})")
+        _begin_build_mode("barracks")
+    elif action == "plan_tower":
+        _begin_build_mode("tower")
     elif action == "dispatch_workers_build":
-        if camp.dispatch_workers_to_build(selected_only=True):
-            print("Selected workers dispatched to build/repair barracks")
-        else:
-            print("Select workers first to build a barracks")
+        camp.dispatch_workers_to_build()
     elif action == "dispatch_workers_chop":
-        if camp.dispatch_workers_to_chop(selected_only=True):
-            print("Selected workers dispatched to chop oak tree")
-        else:
-            print("Select workers first to chop oak trees")
+        camp.dispatch_workers_to_chop()
     elif action == "train_worker":
-        if camp.train_unit("worker"):
-            print(f"Trained Worker (wood left: {camp.wood})")
-        else:
-            print(f"Need {camp.WORKER_COST} wood")
+        camp.train_unit("worker")
     elif action == "train_warrior":
-        if not camp.has_selected_barracks:
-            print("Select a barracks first to train warriors")
-        elif camp.train_unit("warrior"):
-            print(f"Trained Warrior (wood left: {camp.wood})")
-        else:
-            print(f"Need {camp.WARRIOR_COST} wood")
-    elif action == "wood_target_prev":
-        camp.adjust_wood_target(-25)
-    elif action == "wood_target_next":
-        camp.adjust_wood_target(25)
-    elif action == "add_wood_25":
-        camp.add_wood(25)
+        camp.train_unit("warrior")
 
 
 def on_mouse_button(win, button, action, mods):
-    global box_selecting, box_start, box_end, box_additive, placing_barracks
+    global box_selecting, box_start, box_end, box_additive, placing_mode
     if flying_mode:
         return
     win_size = glfw.get_window_size(win)
     if button == glfw.MOUSE_BUTTON_LEFT:
         if mouse_captured:
-            if action == glfw.PRESS:
-                camp.trigger_action_selected()
             return
         xpos, ypos = glfw.get_cursor_pos(win)
         if action == glfw.PRESS:
@@ -253,44 +210,39 @@ def on_mouse_button(win, button, action, mods):
             if menu_hit is not None:
                 handle_menu_action(menu_hit)
                 return
-        if placing_barracks:
+            if over_wood_menu(xpos, ypos, menu_open):
+                return
+        if placing_mode is not None:
             if action == glfw.PRESS:
-                origin, ray_dir = ray_from_screen(cam_pos, yaw, pitch, win_size, xpos, ypos)
-                hit_xz = intersect_ray_terrain_y0(origin, ray_dir)
-                if hit_xz and camp.place_barracks_at(hit_xz[0], hit_xz[1], pay_wood=True, start_under_construction=True):
-                    placing_barracks = False
-                    print(f"New barracks #{len(camp.barracks_list)} at ({hit_xz[0]:.1f}, {hit_xz[1]:.1f})")
+                hit = intersect_ray_terrain(*ray_from_screen(cam_pos, yaw, pitch, win_size, xpos, ypos))
+                if hit and only_workers_selected(camp) and camp.place_structure(placing_mode, *hit):
+                    placing_mode = None
                 else:
-                    print("Cannot place barracks there (check space & wood)")
+                    print("Cannot build there (check space, wood and selected workers).")
             return
         if action == glfw.PRESS:
             box_selecting = True
-            box_start = (xpos, ypos)
-            box_end = (xpos, ypos)
+            box_start = box_end = (xpos, ypos)
             box_additive = (mods & glfw.MOD_CONTROL) != 0
         elif action == glfw.RELEASE and box_selecting:
             box_selecting = False
             box_end = (xpos, ypos)
-            drag_dist = math.hypot(box_end[0] - box_start[0], box_end[1] - box_start[1])
-            if drag_dist >= BOX_SELECT_MIN_DRAG:
-                selected = camp.select_units_in_box(
-                    cam_pos, yaw, pitch, win_size,
+            if math.hypot(box_end[0] - box_start[0], box_end[1] - box_start[1]) >= BOX_SELECT_MIN_DRAG:
+                select_in_box_mvp(
+                    camp, camp.towers, current_mvp, win_size, CAMP_ORIGIN,
                     box_start[0], box_start[1], box_end[0], box_end[1],
                     additive=box_additive,
                 )
             else:
-                selected = camp.pick_warrior(
-                    cam_pos, yaw, pitch, win_size, xpos, ypos, additive=box_additive
-                )
+                origin, ray_dir = ray_from_screen(cam_pos, yaw, pitch, win_size, xpos, ypos)
+                pick_single_entity_ray(camp, camp.towers, origin, ray_dir, CAMP_ORIGIN, additive=box_additive)
                 if (mods & glfw.MOD_SHIFT) != 0:
                     engage_mouse_look(win)
-            names = [camp.units[i].name for i in sorted(selected)]
-            names.extend(f"Barracks {i + 1}" for i in sorted(camp.selected_barracks_indices))
-            print("Selected:", ", ".join(names) or "none")
+            print("Selected:", format_selection_log(camp))
     elif button == glfw.MOUSE_BUTTON_RIGHT and action == glfw.PRESS:
-        if placing_barracks:
-            placing_barracks = False
-            print("Barracks placement cancelled")
+        if placing_mode is not None:
+            placing_mode = None
+            print("Construction cancelled")
             return
         if mouse_captured:
             release_mouse_look(win)
@@ -328,7 +280,7 @@ def on_cursor_pos(win, xpos, ypos):
 
 
 def on_key(win, key, scancode, action, mods):
-    global save_requested, use_center_warp, placing_barracks, box_selecting, menu_open
+    global save_requested, use_center_warp, placing_mode, box_selecting, menu_open, paused
     if action != glfw.PRESS:
         return
     if key == MENU_TOGGLE_KEY:
@@ -336,13 +288,18 @@ def on_key(win, key, scancode, action, mods):
     elif key == FLY_TOGGLE_KEY:
         set_flying_mode(win, not flying_mode)
     elif key == BARRACKS_PLACE_KEY and not flying_mode and not mouse_captured:
-        placing_barracks = not placing_barracks
-        box_selecting = False
-        print("Barracks placement:", "ON (LMB to build, RMB/Esc to cancel)" if placing_barracks else "OFF")
+        if placing_mode == "barracks":
+            placing_mode = None
+        else:
+            _begin_build_mode("barracks")
+    elif key == TOWER_PLACE_KEY and not flying_mode and not mouse_captured:
+        if placing_mode == "tower":
+            placing_mode = None
+        else:
+            _begin_build_mode("tower")
     elif key == glfw.KEY_ESCAPE:
-        if placing_barracks:
-            placing_barracks = False
-            print("Barracks placement cancelled")
+        if placing_mode is not None:
+            placing_mode = None
         elif flying_mode:
             set_flying_mode(win, False)
         elif mouse_captured:
@@ -355,15 +312,18 @@ def on_key(win, key, scancode, action, mods):
             engage_mouse_look(win)
     elif key == glfw.KEY_G and not flying_mode:
         cx, cy = window_center(win)
-        additive = (mods & glfw.MOD_CONTROL) != 0
-        camp.pick_warrior(cam_pos, yaw, pitch, glfw.get_window_size(win), cx, cy, additive=additive)
+        origin, ray_dir = ray_from_screen(cam_pos, yaw, pitch, glfw.get_window_size(win), cx, cy)
+        pick_single_entity_ray(camp, camp.towers, origin, ray_dir, CAMP_ORIGIN, additive=(mods & glfw.MOD_CONTROL) != 0)
     elif key == glfw.KEY_C and not flying_mode:
-        camp.clear_orders()
-    elif key == glfw.KEY_R:
-        camp.reset_barracks_health()
-        print("Barracks HP reset")
-    elif key == glfw.KEY_F:
-        camp.trigger_action_selected()
+        clear_all_selection(camp)
+    elif key == glfw.KEY_X:
+        camp.stop_selected()
+    elif key == glfw.KEY_O:
+        paused = not paused
+    elif key == glfw.KEY_ENTER and camp.state != "playing":
+        camp.reset()
+        clear_all_selection(camp)
+        placing_mode = None
     elif key == glfw.KEY_P:
         save_requested = True
 
@@ -373,230 +333,12 @@ glfw.set_cursor_pos_callback(window, on_cursor_pos)
 glfw.set_key_callback(window, on_key)
 
 
-def look_at(eye, tgt, up):
-    f = unit(sub(tgt, eye))
-    s = unit(cross(f, up))
-    u = cross(s, f)
-    return [
-        s[0], u[0], -f[0], 0,
-        s[1], u[1], -f[1], 0,
-        s[2], u[2], -f[2], 0,
-        -dot(s, eye), -dot(u, eye), dot(f, eye), 1,
-    ]
-
-
-def perspective(fov, aspect, near, far):
-    q = 1 / math.tan(fov / 2)
-    return [
-        q / aspect, 0, 0, 0,
-        0, q, 0, 0,
-        0, 0, (far + near) / (near - far), -1,
-        0, 0, 2 * far * near / (near - far), 0,
-    ]
-
-
-def matmul(a, b):
-    out = [0.0] * 16
-    for col in range(4):
-        for row in range(4):
-            out[col * 4 + row] = sum(a[k * 4 + row] * b[col * 4 + k] for k in range(4))
-    return out
-
-
 def save_screenshot(width, height, path):
     glPixelStorei(GL_PACK_ALIGNMENT, 1)
     pixels = glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE)
     image = Image.frombytes("RGBA", (width, height), pixels).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
     image.convert("RGB").save(path)
     print("Saved:", path)
-
-
-def dim_vertices(verts, factor=0.45):
-    out = list(verts)
-    for i in range(6, len(out), 9):
-        out[i] *= factor
-        out[i + 1] *= factor
-        out[i + 2] *= factor
-    return out
-
-
-def make_tree_model_matrix(origin, fall_angle_deg=0.0, fall_yaw_deg=0.0, scale=1.0):
-    ox, oy, oz = origin
-    rf = math.radians(fall_angle_deg)
-    ry = math.radians(fall_yaw_deg)
-    cf, sf = math.cos(rf), math.sin(rf)
-    cy, sy = math.cos(ry), math.sin(ry)
-
-    s = scale
-    m00 = cy * s
-    m01 = sy * sf * s
-    m02 = sy * cf * s
-
-    m10 = 0.0
-    m11 = cf * s
-    m12 = -sf * s
-
-    m20 = -sy * s
-    m21 = cy * sf * s
-    m22 = cy * cf * s
-
-    return [
-        m00, m10, m20, 0.0,
-        m01, m11, m21, 0.0,
-        m02, m12, m22, 0.0,
-        ox,  oy,  oz,  1.0,
-    ]
-
-
-def smoothstep(e0, e1, x):
-    t = max(0.0, min(1.0, (x - e0) / (e1 - e0)))
-    return t * t * (3.0 - 2.0 * t)
-
-
-def _ease_out_cubic(x):
-    t = max(0.0, min(1.0, x))
-    return 1.0 - (1.0 - t) ** 3
-
-
-def _phase_window(x, start, peak, end):
-    if x <= start or x >= end:
-        return 0.0
-    return smoothstep(start, peak, x) if x < peak else (1.0 - smoothstep(peak, end, x))
-
-
-def make_warrior_pose(unit_state, t, moving=False, attack=0.0):
-    attack = max(0.0, min(1.0, attack))
-    if moving:
-        s, c = math.sin(unit_state.walk_phase), math.cos(unit_state.walk_phase)
-        bob = abs(s) * 0.06
-        l_up, l_low = s * 32.0, max(0.0, -s) * 42.0 + 10.0
-        r_up, r_low = -s * 32.0, max(0.0, s) * 42.0 + 10.0
-        la_up, la_low = -s * 26.0 + 12.0, -36.0 - max(0.0, s) * 18.0
-        ra_up, ra_low = s * 34.0 - 24.0, -55.0 - abs(c) * 20.0
-    else:
-        idle = math.sin(t * 2.0 + unit_state.walk_phase)
-        bob = idle * 0.015
-        l_up, l_low = -10.0, 14.0
-        r_up, r_low = 10.0, 14.0
-        la_up, la_low = 14.0 + idle * 3.0, -42.0
-        ra_up, ra_low = -26.0 - idle * 3.0, -62.0
-
-    windup = _phase_window(attack, 0.02, 0.34, 0.46)
-    strike_snap = _ease_out_cubic(smoothstep(0.35, 0.58, attack))
-    follow_hold = _phase_window(attack, 0.45, 0.64, 0.96)
-    recover = smoothstep(0.76, 1.0, attack)
-    brace = max(windup * 0.65, strike_snap, follow_hold * 0.85) * (1.0 - recover * 0.75)
-
-    yaw_rad = math.radians(unit_state.yaw)
-    lunge = 0.14 * strike_snap + 0.06 * follow_hold
-    wx, wy, wz = unit_state.pos
-
-    return WarriorPose(
-        root=(wx + math.sin(yaw_rad) * lunge, wy + bob - 0.04 * windup - 0.14 * strike_snap, wz + math.cos(yaw_rad) * lunge),
-        body_yaw=unit_state.yaw - windup * 34.0 + strike_snap * 58.0 - recover * 14.0,
-        torso_lean=(8.0 if moving else 4.0) * (1.0 - brace * 0.5) - windup * 10.0 + strike_snap * 34.0 + follow_hold * 8.0,
-        head_yaw=-windup * 10.0 + strike_snap * 20.0,
-        head_pitch=-6.0 * windup + 10.0 * strike_snap,
-        left_arm=WarriorLimbPose(
-            upper_pitch=la_up * (1.0 - brace) + (-18.0 * windup + 36.0 * strike_snap + 12.0 * follow_hold) * brace,
-            upper_roll=16.0 + 18.0 * strike_snap,
-            lower_pitch=la_low * (1.0 - brace) + (-88.0 * windup - 52.0 * strike_snap) * brace,
-        ),
-        right_arm=WarriorLimbPose(
-            upper_pitch=ra_up * (1.0 - brace) + (-148.0 * windup + 52.0 * strike_snap + 18.0 * follow_hold) * brace,
-            upper_roll=-18.0 + (-38.0 * windup + 68.0 * strike_snap + 24.0 * follow_hold) * brace,
-            lower_pitch=ra_low * (1.0 - brace) + (-102.0 * windup - 8.0 * strike_snap - 22.0 * follow_hold) * brace,
-        ),
-        left_leg=WarriorLimbPose(
-            upper_pitch=l_up * (1.0 - brace) + (-38.0 * windup - 42.0 * strike_snap) * brace,
-            upper_roll=4.0 + 8.0 * strike_snap,
-            lower_pitch=l_low * (1.0 - brace) + (26.0 + 22.0 * strike_snap) * brace,
-        ),
-        right_leg=WarriorLimbPose(
-            upper_pitch=r_up * (1.0 - brace) + (24.0 * windup + 38.0 * strike_snap) * brace,
-            upper_roll=-4.0 - 8.0 * strike_snap,
-            lower_pitch=r_low * (1.0 - brace) + (18.0 + 14.0 * strike_snap) * brace,
-        ),
-    )
-
-
-def make_worker_pose(unit_state, t, moving=False, gather=0.0):
-    gather = max(0.0, min(1.0, gather))
-    if moving:
-        s, c = math.sin(unit_state.walk_phase), math.cos(unit_state.walk_phase)
-        bob = abs(s) * 0.05
-        l_up, l_low = s * 28.0, max(0.0, -s) * 36.0 + 8.0
-        r_up, r_low = -s * 28.0, max(0.0, s) * 36.0 + 8.0
-        la_up, la_low = -16.0 - s * 16.0, -34.0
-        ra_up, ra_low = s * 24.0, -26.0 - abs(c) * 12.0
-    else:
-        idle = math.sin(t * 2.1 + unit_state.walk_phase)
-        bob = idle * 0.012
-        l_up, l_low = -6.0, 10.0
-        r_up, r_low = 6.0, 10.0
-        la_up, la_low = -12.0 + idle * 2.5, -36.0
-        ra_up, ra_low = 8.0 - idle * 2.5, -24.0
-
-    swing = _phase_window(gather, 0.05, 0.55, 0.95)
-    wx, wy, wz = unit_state.pos
-
-    return WorkerPose(
-        root=(wx, wy + bob - 0.08 * swing, wz),
-        body_yaw=unit_state.yaw,
-        torso_lean=(6.0 if moving else 3.0) + 24.0 * swing,
-        head_yaw=0.0,
-        head_pitch=12.0 * swing,
-        left_arm=WorkerLimbPose(
-            upper_pitch=la_up - 56.0 * swing,
-            upper_roll=12.0,
-            lower_pitch=la_low - 28.0 * swing,
-        ),
-        right_arm=WorkerLimbPose(
-            upper_pitch=ra_up - 32.0 * swing,
-            upper_roll=-12.0,
-            lower_pitch=ra_low - 18.0 * swing,
-        ),
-        left_leg=WorkerLimbPose(upper_pitch=l_up, upper_roll=3.0, lower_pitch=l_low),
-        right_leg=WorkerLimbPose(upper_pitch=r_up, upper_roll=-3.0, lower_pitch=r_low),
-    )
-
-
-def _rot_y_xz(x, z, yaw_deg):
-    rad = math.radians(yaw_deg)
-    c, s = math.cos(rad), math.sin(rad)
-    return x * c + z * s, -x * s + z * c
-
-
-def build_barracks_damage_fire(origin, yaw_deg, t, hp_ratio):
-    ox, oy, oz = origin
-    intensity = max(0.45, min(1.35, 1.45 - hp_ratio))
-    verts = []
-    normal = (0.0, 1.0, 0.0)
-    clusters = (
-        (-1.25, 0.35, 0.95, 0.34, 1.35, 0.0),
-        (1.35, 0.35, 0.70, 0.30, 1.20, 1.7),
-        (0.10, 1.55, -0.25, 0.46, 1.85, 3.1),
-        (-0.85, 1.15, -0.95, 0.32, 1.40, 4.4),
-        (1.05, 1.05, -0.85, 0.28, 1.25, 5.2),
-    )
-    for lx, ly, lz, rad, h, phase in clusters:
-        flicker = 0.78 + 0.22 * math.sin(t * 11.5 + phase)
-        wx, wz = _rot_y_xz(lx, lz, yaw_deg)
-        bx, by, bz = ox + wx, oy + ly, oz + wz
-        tx = bx + 0.16 * math.sin(t * 7.2 + phase)
-        ty = by + h * flicker * intensity
-        tz = bz + 0.12 * math.cos(t * 6.4 + phase * 1.3)
-        sides = 5
-        for i in range(sides):
-            a0 = 2.0 * math.pi * i / sides + t * 2.5
-            a1 = 2.0 * math.pi * (i + 1) / sides + t * 2.5
-            r_cur = rad * flicker
-            p0 = (bx + math.cos(a0) * r_cur, by, bz + math.sin(a0) * r_cur)
-            p1 = (bx + math.cos(a1) * r_cur, by, bz + math.sin(a1) * r_cur)
-            verts.extend((*p0, *normal, 1.0, 0.42, 0.06))
-            verts.extend((*p1, *normal, 1.0, 0.72, 0.14))
-            verts.extend((tx, ty, tz, *normal, 1.0, 0.92, 0.38))
-    return verts
 
 
 stride = 9 * 4
@@ -615,15 +357,10 @@ def draw_vbo(vbo, count):
     if count <= 0:
         return
     glBindBuffer(GL_ARRAY_BUFFER, vbo)
-    if pos_loc >= 0:
-        glEnableVertexAttribArray(pos_loc)
-        glVertexAttribPointer(pos_loc, 3, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(0))
-    if norm_loc >= 0:
-        glEnableVertexAttribArray(norm_loc)
-        glVertexAttribPointer(norm_loc, 3, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(12))
-    if col_loc >= 0:
-        glEnableVertexAttribArray(col_loc)
-        glVertexAttribPointer(col_loc, 3, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(24))
+    for loc, off in ((pos_loc, 0), (norm_loc, 12), (col_loc, 24)):
+        if loc >= 0:
+            glEnableVertexAttribArray(loc)
+            glVertexAttribPointer(loc, 3, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(off))
     glDrawArrays(GL_TRIANGLES, 0, count)
 
 
@@ -641,11 +378,7 @@ tree_vertices = build_oak_tree()
 tree_vertex_count = len(tree_vertices) // 9
 tree_vbo = glGenBuffers(1)
 glBindBuffer(GL_ARRAY_BUFFER, tree_vbo)
-glBufferData(
-    GL_ARRAY_BUFFER,
-    struct.pack("<%sf" % len(tree_vertices), *tree_vertices),
-    GL_STATIC_DRAW,
-)
+glBufferData(GL_ARRAY_BUFFER, struct.pack("<%sf" % len(tree_vertices), *tree_vertices), GL_STATIC_DRAW)
 
 land_verts, water_cells = build_terrain_parts()
 land_vertex_count = len(land_verts) // 9
@@ -654,81 +387,66 @@ glBindBuffer(GL_ARRAY_BUFFER, land_vbo)
 glBufferData(GL_ARRAY_BUFFER, struct.pack("<%sf" % len(land_verts), *land_verts), GL_STATIC_DRAW)
 
 water_vbo = glGenBuffers(1)
-last_water_t = -1.0
-water_vertex_count = 0
+camp_vbo = glGenBuffers(1)
+last_water_t = last_camp_t = -1.0
+water_vertex_count = camp_vertex_count = 0
 
-unit_vbos = [glGenBuffers(1) for _ in camp.units]
-barracks_vbos = [glGenBuffers(1) for _ in camp.barracks_list]
+unit_vbo = glGenBuffers(1)
+building_vbo = glGenBuffers(1)
+barracks_mesh_cache = {}
+last_barracks_grade_t = -1.0
+
 fire_vbo = glGenBuffers(1)
 selection_vbo = glGenBuffers(1)
 ghost_vbo = glGenBuffers(1)
 
 glEnable(GL_DEPTH_TEST)
 glDisable(GL_CULL_FACE)
-glClearColor(0.72, 0.83, 0.90, 1.0)
+glClearColor(0.72, 0.84, 0.92, 1.0)
 
-start_time = glfw.get_time()
-last_time = start_time
+start_time = last_time = glfw.get_time()
 
 while not glfw.window_should_close(window):
     now = glfw.get_time()
     dt = min(now - last_time, 0.1)
     elapsed = now - start_time
     last_time = now
-
     glfw.poll_events()
-
-    while len(unit_vbos) < len(camp.units):
-        unit_vbos.append(glGenBuffers(1))
-    while len(barracks_vbos) < len(camp.barracks_list):
-        barracks_vbos.append(glGenBuffers(1))
 
     front, right, _up = camera_basis(yaw, pitch, world_up)
     flat_front = unit((math.cos(math.radians(yaw)), 0.0, math.sin(math.radians(yaw))))
-
     sprint = 2.0 if glfw.get_key(window, glfw.KEY_LEFT_SHIFT) == glfw.PRESS else 1.0
     speed = (fly_speed if flying_mode else move_speed) * sprint
     move_dir = front if flying_mode else flat_front
 
-    if glfw.get_key(window, glfw.KEY_W) == glfw.PRESS:
-        cam_pos = [cam_pos[i] + move_dir[i] * speed * dt for i in range(3)]
-    if glfw.get_key(window, glfw.KEY_S) == glfw.PRESS:
-        cam_pos = [cam_pos[i] - move_dir[i] * speed * dt for i in range(3)]
-    if glfw.get_key(window, glfw.KEY_D) == glfw.PRESS:
-        cam_pos = [cam_pos[i] + right[i] * speed * dt for i in range(3)]
-    if glfw.get_key(window, glfw.KEY_A) == glfw.PRESS:
-        cam_pos = [cam_pos[i] - right[i] * speed * dt for i in range(3)]
+    for key, vec, sign in (
+        (glfw.KEY_W, move_dir, 1.0),
+        (glfw.KEY_S, move_dir, -1.0),
+        (glfw.KEY_D, right, 1.0),
+        (glfw.KEY_A, right, -1.0),
+    ):
+        if glfw.get_key(window, key) == glfw.PRESS:
+            cam_pos = [cam_pos[i] + vec[i] * speed * dt * sign for i in range(3)]
     if glfw.get_key(window, glfw.KEY_SPACE) == glfw.PRESS or glfw.get_key(window, glfw.KEY_E) == glfw.PRESS:
         cam_pos[1] += speed * dt
     if glfw.get_key(window, glfw.KEY_Q) == glfw.PRESS:
         cam_pos[1] -= speed * dt
 
-    tree_break_prog = camp.update_trees(dt)
-    moving_flags = camp.update_movement(dt)
-    attack_values = [
-        u.update_attack(dt, on_impact=camp.apply_barracks_damage if u.attack_barracks else None)
-        for u in camp.units
-    ]
-    gather_values = [
-        u.update_gather(
-            dt,
-            on_chop_wood=camp.chop_tree_wood,
-            on_build_barracks=camp.apply_barracks_construction,
-        )
-        for u in camp.units
-    ]
+    cam_pos[0] = max(-30.0, min(30.0, cam_pos[0]))
+    cam_pos[1] = max(1.5, min(40.0, cam_pos[1]))
+    cam_pos[2] = max(-30.0, min(30.0, cam_pos[2]))
 
+    tree_break_prog = update_game(camp, 0.0 if paused else dt)
     win_size = glfw.get_window_size(window)
-    camp.update_hover(mouse_captured or flying_mode or placing_barracks, cam_pos, yaw, pitch, win_size)
+    camp.update_hover(mouse_captured or flying_mode or (placing_mode is not None), cam_pos, yaw, pitch, win_size)
 
     fb_w, fb_h = glfw.get_framebuffer_size(window)
     fb_w, fb_h = max(1, fb_w), max(1, fb_h)
-
     view = look_at(tuple(cam_pos), add(tuple(cam_pos), front), world_up)
     projection = perspective(math.radians(42), fb_w / fb_h, 0.1, 100.0)
-    mvp = matmul(projection, view)
+    current_mvp = matmul(projection, view)
 
-    glUniformMatrix4fv(mvp_loc, 1, GL_FALSE, (ctypes.c_float * 16)(*mvp))
+    glUniformMatrix4fv(mvp_loc, 1, GL_FALSE, (ctypes.c_float * 16)(*current_mvp))
     glViewport(0, 0, fb_w, fb_h)
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
 
@@ -744,116 +462,145 @@ while not glfw.window_should_close(window):
             glBufferData(GL_ARRAY_BUFFER, struct.pack("<%sf" % len(water_verts), *water_verts), GL_DYNAMIC_DRAW)
     draw_vbo(water_vbo, water_vertex_count)
 
+    camp_team = "player"
+    if elapsed - last_camp_t >= 0.08:
+        last_camp_t = elapsed
+        camp_verts = apply_building_trim_team_color(
+            build_camp(origin=CAMP_ORIGIN, yaw=CAMP_YAW, t=elapsed),
+            team=camp_team,
+            kind="camp",
+            strength=0.35,
+        )
+        camp_vertex_count = len(camp_verts) // 9
+        if camp_vertex_count > 0:
+            glBindBuffer(GL_ARRAY_BUFFER, camp_vbo)
+            glBufferData(GL_ARRAY_BUFFER, struct.pack("<%sf" % len(camp_verts), *camp_verts), GL_DYNAMIC_DRAW)
+    draw_vbo(camp_vbo, camp_vertex_count)
+
     for i, tr in enumerate(camp.trees):
         if not tr.visible:
             continue
-        fall_deg = _ease_out_cubic(tree_break_prog[i]) * 88.0 if tr.breaking else 0.0
+        fall_deg = ease_out_cubic(tree_break_prog[i]) * 88.0 if tr.breaking else 0.0
         scale = 1.0 - 0.35 * (tree_break_prog[i] ** 2) if tr.breaking else 1.0
-        set_model_matrix(
-            make_tree_model_matrix(
-                tr.origin,
-                fall_angle_deg=fall_deg,
-                fall_yaw_deg=tr.fall_yaw,
-                scale=scale,
-            )
-        )
+        set_model_matrix(make_tree_model_matrix(tr.origin, fall_angle_deg=fall_deg, fall_yaw_deg=tr.fall_yaw, scale=scale))
         draw_vbo(tree_vbo, tree_vertex_count)
 
     set_model_matrix(MAT4_IDENTITY)
 
     selection_verts = []
-    for i, u in enumerate(camp.units):
+
+    def ring(x, z, radius):
+        selection_verts.extend(build_selection_circle((x, z), radius=radius, y=max(0.0, terrain_height(x, z)) + 0.08))
+
+    unit_verts = []
+    for u in camp.units + camp.enemies:
         if u.role == "worker":
-            pose = make_worker_pose(u, elapsed, moving=moving_flags[i], gather=gather_values[i])
-            mesh = build_worker(pose)
+            if not u.alive:
+                continue
+            raw = build_worker(make_worker_pose(u, elapsed, moving=u.moving, gather=u.progress))
         else:
-            pose = make_warrior_pose(u, elapsed, moving=moving_flags[i], attack=attack_values[i])
-            mesh = build_warrior(pose)
-        u.center = (pose.root[0], 1.05, pose.root[2])
-        bind_and_draw(unit_vbos[i], mesh)
-        if camp.is_selected(i):
-            selection_verts.extend(build_selection_circle((u.center[0], u.center[2]), radius=0.95))
+            pose = make_warrior_pose(u, elapsed, moving=u.moving, attack=u.progress)
+            pose.death = min(1.0, u.dead_time / 0.7)
+            raw = build_warrior(pose)
+        unit_verts.extend(apply_unit_dress_team_color(raw, team=u.team, base_y=u.pos[1] - 1.0))
+    bind_and_draw(unit_vbo, unit_verts)
+    for u in camp.selected_units:
+        ring(u.pos[0], u.pos[2], 0.75)
+
+    if elapsed - last_barracks_grade_t >= 0.08:
+        last_barracks_grade_t = elapsed
+        barracks_mesh_cache.clear()
 
     for i, b in enumerate(camp.barracks_list):
         if not b.visible:
             continue
-        raw_barracks = build_barracks(origin=b.origin, yaw=BARRACKS_YAW, t=elapsed)
-        if b.state == "under_construction":
-            raw_barracks = dim_vertices(raw_barracks, factor=0.58)
-        bind_and_draw(barracks_vbos[i], raw_barracks)
-        if camp.is_barracks_selected(i):
-            selection_verts.extend(build_selection_circle((b.origin[0], b.origin[2]), radius=b.radius + 0.35))
-
+        key = (b.origin, b.state)
+        if key not in barracks_mesh_cache:
+            graded = apply_building_trim_team_color(
+                build_barracks(origin=b.origin, yaw=BARRACKS_YAW, t=elapsed), base_y=b.origin[1])
+            if b.state == "under_construction":
+                graded = dim_vertices(graded, factor=0.58)
+            barracks_mesh_cache[key] = graded
+        bind_and_draw(building_vbo, barracks_mesh_cache[key])
+        if i in camp.selected_barracks_indices:
+            ring(b.origin[0], b.origin[2], b.radius + 0.35)
         if b.burning:
-            hp_ratio = b.hp / b.max_hp
-            bind_and_draw(fire_vbo, build_barracks_damage_fire(b.origin, BARRACKS_YAW, elapsed, hp_ratio))
+            bind_and_draw(fire_vbo, build_barracks_damage_fire(b.origin, BARRACKS_YAW, elapsed, b.hp / b.max_hp))
 
+    for i, tw in enumerate(camp.towers):
+        mesh = apply_building_trim_team_color(
+            build_guard_tower(origin=tw.origin, t=elapsed), kind="tower", strength=0.45, base_y=tw.origin[1])
+        bind_and_draw(building_vbo, mesh)
+        if i in camp.selected_tower_indices:
+            ring(tw.origin[0], tw.origin[2], tw.radius + 0.25)
+
+    arrow_verts = []
+    for a, b, _ in camp.arrows:
+        for p in ((a[0], a[1] + 0.07, a[2]), (a[0], a[1] - 0.07, a[2]), b):
+            arrow_verts.extend((*p, 0.0, 1.0, 0.0, 1.0, 0.9, 0.55))
+    bind_and_draw(fire_vbo, arrow_verts)
+
+    if camp.selected_camp:
+        selection_verts.extend(build_selection_circle((CAMP_ORIGIN[0], CAMP_ORIGIN[2]), radius=CAMP_OBSTACLE_RADIUS + 0.35, y=0.3))
+    for i, tr in enumerate(camp.trees):
+        if tr.visible and i in camp.selected_tree_indices:
+            selection_verts.extend(build_selection_circle((tr.origin[0], tr.origin[2]), radius=1.25))
     if selection_verts:
         bind_and_draw(selection_vbo, selection_verts)
 
-    if placing_barracks and not flying_mode and not mouse_captured:
+    if placing_mode is not None and not flying_mode and not mouse_captured:
         origin, ray_dir = ray_from_screen(cam_pos, yaw, pitch, win_size, camp.cursor_pos[0], camp.cursor_pos[1])
-        hit_xz = intersect_ray_terrain_y0(origin, ray_dir)
+        hit_xz = intersect_ray_terrain(origin, ray_dir)
         if hit_xz is not None:
             gx, gz = hit_xz
-            valid = camp.can_place_barracks_at(gx, gz) and camp.wood >= camp.BARRACKS_COST
-            marker_verts = build_ghost_marker((gx, gz), radius=camp.barracks_radius, valid=valid)
-            ghost_verts = dim_vertices(
-                build_barracks(origin=(gx, 0.0, gz), yaw=BARRACKS_YAW, t=elapsed),
-                factor=0.45,
-            )
-            bind_and_draw(selection_vbo, marker_verts)
-            bind_and_draw(ghost_vbo, ghost_verts)
+            gy = max(0.0, terrain_height(gx, gz))
+            if placing_mode == "barracks":
+                rad, cost = camp.barracks_radius, camp.BARRACKS_COST
+                ghost = build_barracks(origin=(gx, gy, gz), yaw=BARRACKS_YAW, t=elapsed)
+            else:
+                rad, cost = GUARD_TOWER_RADIUS, camp.TOWER_COST
+                ghost = build_guard_tower(origin=(gx, gy, gz), t=elapsed)
+            valid = only_workers_selected(camp) and camp.wood >= cost and camp.can_place(gx, gz, rad)
+            bind_and_draw(selection_vbo, build_ghost_marker((gx, gz), radius=rad, valid=valid, y=gy + 0.1))
+            bind_and_draw(ghost_vbo, dim_vertices(ghost, factor=0.45))
+
+    bars = []
+    things = [(u.pos[0], u.pos[1] + 1.25, u.pos[2], u.hp / u.max_hp, u.team == "enemy")
+              for u in camp.units + camp.enemies if u.alive and (u.hp < u.max_hp or u.team == "enemy")]
+    things += [(b.origin[0], b.origin[1] + 3.0, b.origin[2], b.hp / b.max_hp, False)
+               for b in camp.barracks_list if b.visible and b.hp < b.max_hp]
+    for x, y, z, ratio, enemy in things:
+        screen = project_mvp_to_screen(current_mvp, (x, y, z), win_size)
+        if screen:
+            bars.append((screen[0], screen[1], ratio, enemy))
+    draw_health_bars(win_size, bars, program)
+
+    next_wave = f"next raid: {int(camp.wave_timer)}" if camp.wave < FINAL_WAVE else "final raid!"
+    draw_status(win_size, [f"raid {camp.wave}/{FINAL_WAVE}", next_wave, f"camp hp: {int(camp.camp_hp)}"], program)
+    if camp.state != "playing":
+        title = "victory! the camp stands" if camp.state == "won" else "the camp has fallen"
+        draw_status(win_size, [title, "press enter to play again"], program, centered=True)
+    elif paused:
+        draw_status(win_size, ["paused (o)"], program, centered=True)
 
     if not flying_mode and not mouse_captured:
         draw_wood_menu(
-            win_size=win_size,
-            wood=camp.wood,
-            wood_target=camp.wood_target,
-            barracks_cost=camp.BARRACKS_COST,
-            worker_cost=camp.WORKER_COST,
-            warrior_cost=camp.WARRIOR_COST,
-            barracks_state=camp.barracks_state,
-            worker_count=camp.worker_count,
-            warrior_count=camp.warrior_count,
-            selected_workers=camp.selected_worker_count,
-            selected_barracks=camp.selected_barracks_count,
-            menu_open=menu_open,
-            shader_program=program,
+            win_size=win_size, wood=camp.wood, tower_cost=camp.TOWER_COST,
+            barracks_cost=camp.BARRACKS_COST, worker_cost=camp.WORKER_COST, warrior_cost=camp.WARRIOR_COST,
+            worker_count=camp.worker_count, warrior_count=camp.warrior_count,
+            selected_workers=camp.selected_worker_count, selected_barracks=camp.selected_barracks_count,
+            menu_open=menu_open, shader_program=program,
         )
-
-        if placing_barracks:
+        if placing_mode == "barracks":
             draw_info_panel(win_size, camp.cursor_pos[0], camp.cursor_pos[1], ["new barracks", f"cost: {camp.BARRACKS_COST}w", "rmb: cancel"], program)
-        elif camp.hovering_barracks:
-            draw_tooltip_attack(win_size, camp.cursor_pos[0], camp.cursor_pos[1], program)
-        elif not camp.has_selection and not box_selecting:
-            inspect = camp.pick_inspect_target(cam_pos, yaw, pitch, win_size)
-            if inspect is not None:
-                kind, idx = inspect
-                if kind == "unit":
-                    u = camp.units[idx]
-                    if u.role == "worker":
-                        state = u.task if (u.gather_active or u.move_target) else "idle"
-                        lines = [u.name, "role: worker", f"state: {state}", f"wood: {u.resources_gathered}"]
-                    else:
-                        state = "attack" if u.attack_active else ("move" if u.move_target else "idle")
-                        lines = [u.name, "role: warrior", f"state: {state}", f"atk: {int(u.attack_damage)}"]
-                elif kind == "barracks":
-                    b = camp.barracks_list[idx]
-                    lines = [
-                        f"barracks {idx + 1}",
-                        f"hp: {int(b.hp)}/{int(b.max_hp)}",
-                        f"status: {b.state}",
-                    ]
-                else:
-                    tr = camp.trees[idx]
-                    lines = [
-                        tr.name,
-                        f"wood: {tr.wood_remaining}/{tr.max_wood}",
-                        "state: breaking" if tr.breaking else "rmb: chop",
-                    ]
+        elif placing_mode == "tower":
+            draw_info_panel(win_size, camp.cursor_pos[0], camp.cursor_pos[1], ["guard tower", f"cost: {camp.TOWER_COST}w", "rmb: cancel"], program)
+        elif camp.hover_mode is not None:
+            draw_tooltip_action(camp.hover_mode, win_size, camp.cursor_pos[0], camp.cursor_pos[1], program)
+        elif not box_selecting and not over_wood_menu(*camp.cursor_pos, menu_open):
+            lines = camp.inspect_lines(cam_pos, yaw, pitch, win_size)
+            if lines:
                 draw_info_panel(win_size, camp.cursor_pos[0], camp.cursor_pos[1], lines, program)
-
         if box_selecting:
             draw_selection_box(win_size, box_start, box_end, program)
 
@@ -863,14 +610,8 @@ while not glfw.window_should_close(window):
 
     glfw.swap_buffers(window)
 
-glDeleteBuffers(1, [land_vbo])
-glDeleteBuffers(1, [water_vbo])
-glDeleteBuffers(1, [tree_vbo])
-glDeleteBuffers(len(unit_vbos), unit_vbos)
-glDeleteBuffers(len(barracks_vbos), barracks_vbos)
-glDeleteBuffers(1, [fire_vbo])
-glDeleteBuffers(1, [selection_vbo])
-glDeleteBuffers(1, [ghost_vbo])
+buffers = [land_vbo, water_vbo, camp_vbo, tree_vbo, fire_vbo, selection_vbo, ghost_vbo, unit_vbo, building_vbo]
+glDeleteBuffers(len(buffers), buffers)
 glDeleteProgram(program)
 glfw.destroy_window(window)
 glfw.terminate()
