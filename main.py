@@ -1,617 +1,675 @@
-import math
-import struct
-import ctypes
+import math, struct, ctypes, sys, types
 import glfw
-
 from OpenGL.GL import *
+from OpenGL.GL.shaders import compileProgram, compileShader
 from PIL import Image
+import arena_building as campus
+import weapons as W
+import hills
+import sea
+import forest
+from car import Car, build_car, build_wheel, WHEELS
+from oak import build_oak_tree, OakMeshBuilder
+from aircraft import Aircraft, build_airframe, build_propeller, build_airfield, basis
 
-from terrain import build_terrain_parts, build_water_vertices, terrain_height
-from oak import add, sub, unit, build_oak_tree
-from warrior import build_warrior
-from worker import build_worker
-from barracks import build_barracks
-from camp import CAMP_OBSTACLE_RADIUS, build_camp
-from guard_tower import GUARD_TOWER_RADIUS, build_guard_tower
-from raids import FINAL_WAVE, update_game
-from rts_ui import (
-    CAMP_ORIGIN, CampController, build_ghost_marker, build_selection_circle, camera_basis,
-    draw_health_bars, draw_info_panel, draw_selection_box, draw_status, draw_tooltip_action,
-    draw_wood_menu, hit_wood_menu_button, intersect_ray_terrain, over_wood_menu, ray_from_screen,
-)
-from palette_and_shading import (
-    RICH_SHADER_FS,
-    RICH_SHADER_VS,
-    apply_building_trim_team_color,
-    apply_unit_dress_team_color,
-)
-from scene_helpers import (
-    build_barracks_damage_fire, clear_all_selection, dim_vertices, ease_out_cubic,
-    format_selection_log, look_at, make_tree_model_matrix, make_warrior_pose, make_worker_pose,
-    matmul, only_workers_selected, perspective, pick_single_entity_ray, project_mvp_to_screen,
-    select_in_box_mvp,
-)
+VS = """#version 120
+attribute vec3 position, normal, color;
+uniform mat4 mvp, light, model;
+uniform vec3 offset;
+varying vec3 n, c, p;
+varying vec4 s;
+void main(){
+  vec4 w = model * vec4(position + offset, 1.0);
+  n = mat3(model) * normal;
+  c = color;
+  p = w.xyz;
+  s = light * w;
+  gl_Position = mvp * w;
+}"""
 
-W, H = 1024, 1024
-OUTPUT = "scene.png"
+FS = """#version 120
+varying vec3 n, c, p; varying vec4 s;
+uniform vec3 eye; uniform sampler2D shadow; uniform float gloss; uniform float time;
+float hash(vec2 v){ return fract(sin(dot(v, vec2(12.9898,78.233)))*43758.5453); }
+float noise(vec2 v){ vec2 i=floor(v), f=fract(v); f=f*f*(3.0-2.0*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x), f.y); }
+void main(){
+  vec3 N = normalize(n), sun = normalize(vec3(0.35,0.8,0.5));
+  bool under = eye.y < -0.38;
+  if (under && (gloss < 0.0 || gloss > 1.5)) {
+    float rip = noise(p.xz*0.5 + time) * noise(p.xz*1.3 - time*0.7);
+    gl_FragColor = vec4(vec3(0.02,0.2,0.32) + (gloss > 1.5 ? vec3(0.5,0.7,0.7)*rip : vec3(0.0)), 1.0);
+    return;
+  }
+  if (gloss < 0.0) {                       // sky, clouds and sun
+    vec3 d = normalize(p-eye);
+    vec3 sky = mix(vec3(0.74,0.84,0.93), vec3(0.22,0.45,0.82), pow(max(d.y,0.0),0.6));
+    vec2 q2 = d.xz/(d.y+0.12)*1.6;
+    float cl = noise(q2)*0.55 + noise(q2*2.7)*0.3 + noise(q2*7.0)*0.15;
+    sky = mix(sky, vec3(0.98), smoothstep(0.52,0.78,cl)*smoothstep(0.02,0.2,d.y));
+    gl_FragColor = vec4(sky + vec3(1.0,0.85,0.6)*pow(max(dot(d,sun),0.0),600.0), 1.0);
+    return;
+  }
+  if (dot(N, eye-p) < 0.0) N = -N;
+  if (gloss > 1.5) {                       // moving water
+    vec2 w = p.xz;
+    float a = noise(w*0.35 + vec2(time*0.5, time*0.2)), b = noise(w*0.9 - vec2(time*0.3, time*0.7));
+    N = normalize(vec3((a-0.5)*0.5 + (b-0.5)*0.3, 1.0, (b-0.5)*0.5 - (a-0.5)*0.2));
+    vec3 E = normalize(eye-p);
+    float fres = pow(1.0-max(dot(N,E),0.0), 3.0);
+    vec3 water = mix(c*(0.8+0.5*a), vec3(0.6,0.75,0.92), fres);
+    water += vec3(1.0,0.9,0.7)*pow(max(dot(reflect(-sun,N),E),0.0),120.0);
+    float f2 = clamp((distance(eye,p)-60.0)/280.0, 0.0, 0.7);
+    gl_FragColor = vec4(mix(water, vec3(0.74,0.84,0.93), f2), 1.0);
+    return;
+  }
+  vec3 q = s.xyz/s.w*0.5+0.5;
+  float lit = 0.0;
+  for (int i=-1;i<=1;i++) for (int j=-1;j<=1;j++)
+    lit += q.z-0.0015 < texture2D(shadow, q.xy+vec2(i,j)/4096.0).r ? 1.0/9.0 : 0.0;
+  if (q.x<0.0||q.x>1.0||q.y<0.0||q.y>1.0) lit = 1.0;
+  vec3 amb = mix(vec3(0.55,0.50,0.46), vec3(0.66,0.70,0.78), N.y*0.5+0.5);
+  vec3 col = c*(amb + vec3(0.55,0.49,0.38)*max(dot(N,sun),0.0)*lit);
+  col *= 0.95 + 0.1*hash(floor(p.xz*9.0)+floor(p.y*9.0));
+  if (N.y > 0.9 && abs(c.r-0.66) < 0.01) {
+    vec2 g = fract(p.xz/0.6);
+    if (g.x < 0.025 || g.y < 0.025) col *= 0.75;
+  }
+  col *= 0.9 + 0.2*noise(p.xz*0.6 + p.y*0.3);
+  vec3 V = normalize(eye-p);
+  col += gloss*(vec3(0.8)*pow(max(dot(reflect(-sun,N),V),0.0),48.0)*lit
+               + vec3(0.14,0.2,0.3)*pow(1.0-max(dot(N,V),0.0),3.0));
+  float fog = clamp((distance(eye,p)-60.0)/280.0, 0.0, 0.7);
+  gl_FragColor = vec4(mix(col, vec3(0.74,0.84,0.93), fog), 1.0);
+  if (under) gl_FragColor.rgb = mix(col*vec3(0.55,0.85,1.0), vec3(0.02,0.2,0.32), clamp(distance(eye,p)/32.0, 0.0, 1.0));
+}"""
 
-CAMP_YAW = -28.0
-BARRACKS_YAW = -35.0
-FLY_TOGGLE_KEY = glfw.KEY_V
-BARRACKS_PLACE_KEY = glfw.KEY_B
-TOWER_PLACE_KEY = glfw.KEY_T
-MENU_TOGGLE_KEY = glfw.KEY_TAB
-BOX_SELECT_MIN_DRAG = 6.0
+IDENT = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
 
-MAT4_IDENTITY = [
-    1.0, 0.0, 0.0, 0.0,
-    0.0, 1.0, 0.0, 0.0,
-    0.0, 0.0, 1.0, 0.0,
-    0.0, 0.0, 0.0, 1.0,
-]
+def perspective(fov, aspect, near, far):
+    f = 1/math.tan(fov/2)
+    return [f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)/(near-far),-1, 0,0,2*far*near/(near-far),0]
+
+def look_at_basis(eye, right, up, forward):
+    dot = lambda a: a[0]*eye[0] + a[1]*eye[1] + a[2]*eye[2]
+    r, u, f = right, up, forward
+    return [r[0],u[0],-f[0],0, r[1],u[1],-f[1],0, r[2],u[2],-f[2],0, -dot(r),-dot(u),dot(f),1]
+
+def view_matrix(eye, yaw, pitch):
+    cy, sy, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
+    r, u, f = (-sy,0,cy), (-cy*sp,cp,-sy*sp), (cy*cp,sp,sy*cp)
+    return look_at_basis(eye, r, u, f)
+
+def mul(a, b):
+    return [sum(a[k*4+row]*b[col*4+k] for k in range(4)) for col in range(4) for row in range(4)]
+
+def rot_z(a):
+    c, s = math.cos(a), math.sin(a)
+    return [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]
+
+def plane_matrix(plane):
+    left, up, fwd = basis(plane.yaw, plane.pitch, plane.roll)
+    return [*left,0, *up,0, *fwd,0, *plane.pos,1]
+
+def _load_human_class():
+    pkg_name = "_human_pkg"
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = ["."]
+        sys.modules[pkg_name] = pkg
+    for mod in ("skeleton", "animations", "body", "human"):
+        full = f"{pkg_name}.{mod}"
+        if full not in sys.modules:
+            spec = __import__("importlib.util").util.spec_from_file_location(full, f"{mod}.py")
+            module = __import__("importlib.util").util.module_from_spec(spec)
+            sys.modules[full] = module
+            spec.loader.exec_module(module)
+    return sys.modules[f"{pkg_name}.human"].Human
+
+def is_human_visible(h, eye, fwd, fov_rad, aspect, max_dist=70.0, radius=1.35):
+    gx, gy, gz = h.position
+    dx, dy, dz = gx - eye[0], (gy + 0.85) - eye[1], gz - eye[2]
+    dist = math.sqrt(dx*dx + dy*dy + dz*dz)
+    if dist > max_dist + radius:
+        return False
+    if dist <= radius:
+        return True
+    dir_x, dir_y, dir_z = dx / dist, dy / dist, dz / dist
+    dot = dir_x * fwd[0] + dir_y * fwd[1] + dir_z * fwd[2]
+    half_h = 0.5 * fov_rad
+    half_w = math.atan(math.tan(half_h) * max(aspect, 1.0))
+    cone_cos = math.cos(max(half_w, half_h) + math.atan2(radius, dist) + 0.15)
+    return dot >= cone_cos
 
 if not glfw.init():
     raise RuntimeError("GLFW initialization failed")
-
-glfw.window_hint(glfw.VISIBLE, glfw.TRUE)
-glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 2)
-glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 1)
-
-window = glfw.create_window(W, H, "Stone Age Camp - Survive 6 raids | B barracks, T tower, X stop, O pause", None, None)
+glfw.window_hint(glfw.SAMPLES, 4)
+BASE_TITLE = "College"
+window = glfw.create_window(1280, 800, BASE_TITLE, None, None)
 if not window:
-    glfw.terminate()
-    raise RuntimeError("OpenGL window creation failed")
-
+    raise RuntimeError("Window creation failed")
 glfw.make_context_current(window)
 glfw.swap_interval(1)
-
-
-def compile_shader(kind, source):
-    shader = glCreateShader(kind)
-    glShaderSource(shader, source)
-    glCompileShader(shader)
-    if not glGetShaderiv(shader, GL_COMPILE_STATUS):
-        raise RuntimeError(glGetShaderInfoLog(shader).decode(errors="replace"))
-    return shader
-
-
-vs = compile_shader(GL_VERTEX_SHADER, RICH_SHADER_VS)
-fs = compile_shader(GL_FRAGMENT_SHADER, RICH_SHADER_FS)
-program = glCreateProgram()
-glAttachShader(program, vs)
-glAttachShader(program, fs)
-glLinkProgram(program)
-if not glGetProgramiv(program, GL_LINK_STATUS):
-    raise RuntimeError(glGetProgramInfoLog(program).decode(errors="replace"))
-glDeleteShader(vs)
-glDeleteShader(fs)
+program = compileProgram(compileShader(VS, GL_VERTEX_SHADER), compileShader(FS, GL_FRAGMENT_SHADER), validate=False)
 glUseProgram(program)
 
-cam_pos = [9.0, 14.0, 17.0]
-target = (1.0, 0.0, -1.0)
-world_up = (0.0, 1.0, 0.0)
+Human = _load_human_class()
+girl = Human(position=(-28.75, 0.0, -11.8))
+girl.outfit = "lingerie"
+girl.dressed = False
+girl.wear_bra = True
+girl.wear_panty = False
+girl.wear_stockings = True
+girl.heading = 0.0
+girl.play("squat")
 
-init_dir = unit(sub(target, cam_pos))
-yaw = math.degrees(math.atan2(init_dir[2], init_dir[0]))
-pitch = math.degrees(math.asin(max(-0.99, min(0.99, init_dir[1]))))
-
-move_speed, fly_speed = 6.0, 9.0
-mouse_sensitivity, warp_sensitivity = 0.14, 0.18
-flying_mode = mouse_captured = use_center_warp = ignore_next_cursor_event = False
-last_mouse_x = last_mouse_y = None
-save_requested = paused = False
-
-menu_open = True
-placing_mode = None  # None | "barracks" | "tower"
-box_selecting = box_additive = False
-box_start = box_end = (0.0, 0.0)
-current_mvp = MAT4_IDENTITY
-
-camp = CampController()
-
-
-def _begin_build_mode(mode):
-    global placing_mode, box_selecting
-    if not only_workers_selected(camp):
-        print("Select ONLY worker(s) to construct buildings.")
-        return
-    cost = camp.BARRACKS_COST if mode == "barracks" else camp.TOWER_COST
-    if camp.wood < cost:
-        print(f"Need {cost} wood (have {camp.wood})")
-        return
-    placing_mode = mode
-    box_selecting = False
-    label = "barracks" if mode == "barracks" else "guard tower"
-    print(f"Place {label} ({cost} wood): LMB to build, RMB/Esc to cancel")
-
-
-def window_center(win):
-    w, h = glfw.get_window_size(win)
-    return w * 0.5, h * 0.5
-
-
-def warp_cursor_to_center(win):
-    global ignore_next_cursor_event, last_mouse_x, last_mouse_y
-    cx, cy = window_center(win)
-    ignore_next_cursor_event = True
-    glfw.set_cursor_pos(win, cx, cy)
-    last_mouse_x, last_mouse_y = cx, cy
-
-
-def engage_mouse_look(win):
-    global mouse_captured, use_center_warp, last_mouse_x, last_mouse_y, ignore_next_cursor_event
-    mouse_captured = True
-    last_mouse_x = last_mouse_y = None
-    if not use_center_warp:
-        glfw.set_input_mode(win, glfw.CURSOR, glfw.CURSOR_DISABLED)
-        if glfw.get_input_mode(win, glfw.CURSOR) != glfw.CURSOR_DISABLED:
-            use_center_warp = True
-    if use_center_warp:
-        glfw.set_input_mode(win, glfw.CURSOR, glfw.CURSOR_HIDDEN)
-        warp_cursor_to_center(win)
-    else:
-        ignore_next_cursor_event = False
-
-
-def release_mouse_look(win):
-    global mouse_captured, last_mouse_x, last_mouse_y
-    mouse_captured = False
-    last_mouse_x = last_mouse_y = None
-    glfw.set_input_mode(win, glfw.CURSOR, glfw.CURSOR_NORMAL)
-
-
-def set_flying_mode(win, enabled):
-    global flying_mode, box_selecting, placing_mode
-    flying_mode = enabled
-    if flying_mode:
-        box_selecting = False
-        placing_mode = None
-        camp.hover_mode = None
-        engage_mouse_look(win)
-    else:
-        release_mouse_look(win)
-
-
-def apply_look_delta(dx, dy, sens):
-    global yaw, pitch
-    yaw += dx * sens
-    pitch = max(-89.0, min(89.0, pitch + dy * sens))
-
-
-def handle_menu_action(action):
-    global menu_open
-    if action == "toggle_menu":
-        menu_open = not menu_open
-    elif action == "plan_barracks":
-        _begin_build_mode("barracks")
-    elif action == "plan_tower":
-        _begin_build_mode("tower")
-    elif action == "dispatch_workers_build":
-        camp.dispatch_workers_to_build()
-    elif action == "dispatch_workers_chop":
-        camp.dispatch_workers_to_chop()
-    elif action == "train_worker":
-        camp.train_unit("worker")
-    elif action == "train_warrior":
-        camp.train_unit("warrior")
-
-
-def on_mouse_button(win, button, action, mods):
-    global box_selecting, box_start, box_end, box_additive, placing_mode
-    if flying_mode:
-        return
-    win_size = glfw.get_window_size(win)
-    if button == glfw.MOUSE_BUTTON_LEFT:
-        if mouse_captured:
-            return
-        xpos, ypos = glfw.get_cursor_pos(win)
-        if action == glfw.PRESS:
-            menu_hit = hit_wood_menu_button(win_size, xpos, ypos, menu_open=menu_open)
-            if menu_hit is not None:
-                handle_menu_action(menu_hit)
-                return
-            if over_wood_menu(xpos, ypos, menu_open):
-                return
-        if placing_mode is not None:
-            if action == glfw.PRESS:
-                hit = intersect_ray_terrain(*ray_from_screen(cam_pos, yaw, pitch, win_size, xpos, ypos))
-                if hit and only_workers_selected(camp) and camp.place_structure(placing_mode, *hit):
-                    placing_mode = None
-                else:
-                    print("Cannot build there (check space, wood and selected workers).")
-            return
-        if action == glfw.PRESS:
-            box_selecting = True
-            box_start = box_end = (xpos, ypos)
-            box_additive = (mods & glfw.MOD_CONTROL) != 0
-        elif action == glfw.RELEASE and box_selecting:
-            box_selecting = False
-            box_end = (xpos, ypos)
-            if math.hypot(box_end[0] - box_start[0], box_end[1] - box_start[1]) >= BOX_SELECT_MIN_DRAG:
-                select_in_box_mvp(
-                    camp, camp.towers, current_mvp, win_size, CAMP_ORIGIN,
-                    box_start[0], box_start[1], box_end[0], box_end[1],
-                    additive=box_additive,
-                )
-            else:
-                origin, ray_dir = ray_from_screen(cam_pos, yaw, pitch, win_size, xpos, ypos)
-                pick_single_entity_ray(camp, camp.towers, origin, ray_dir, CAMP_ORIGIN, additive=box_additive)
-                if (mods & glfw.MOD_SHIFT) != 0:
-                    engage_mouse_look(win)
-            print("Selected:", format_selection_log(camp))
-    elif button == glfw.MOUSE_BUTTON_RIGHT and action == glfw.PRESS:
-        if placing_mode is not None:
-            placing_mode = None
-            print("Construction cancelled")
-            return
-        if mouse_captured:
-            release_mouse_look(win)
-        else:
-            xpos, ypos = glfw.get_cursor_pos(win)
-            cmd = camp.command_right_click(cam_pos, yaw, pitch, win_size, xpos, ypos)
-            if cmd:
-                print(f"Order: {cmd}")
-
-
-def on_cursor_pos(win, xpos, ypos):
-    global last_mouse_x, last_mouse_y, ignore_next_cursor_event, box_end
-    camp.cursor_pos = (xpos, ypos)
-    if box_selecting and not flying_mode and not mouse_captured:
-        box_end = (xpos, ypos)
-    if not mouse_captured:
-        return
-    if ignore_next_cursor_event:
-        ignore_next_cursor_event = False
-        last_mouse_x, last_mouse_y = xpos, ypos
-        return
-    if use_center_warp:
-        cx, cy = window_center(win)
-        dx, dy = xpos - cx, cy - ypos
-        if abs(dx) > 0.0 or abs(dy) > 0.0:
-            apply_look_delta(dx, dy, warp_sensitivity)
-            warp_cursor_to_center(win)
-        return
-    if last_mouse_x is None:
-        last_mouse_x, last_mouse_y = xpos, ypos
-        return
-    dx, dy = xpos - last_mouse_x, last_mouse_y - ypos
-    last_mouse_x, last_mouse_y = xpos, ypos
-    apply_look_delta(dx, dy, mouse_sensitivity)
-
-
-def on_key(win, key, scancode, action, mods):
-    global save_requested, use_center_warp, placing_mode, box_selecting, menu_open, paused
-    if action != glfw.PRESS:
-        return
-    if key == MENU_TOGGLE_KEY:
-        menu_open = not menu_open
-    elif key == FLY_TOGGLE_KEY:
-        set_flying_mode(win, not flying_mode)
-    elif key == BARRACKS_PLACE_KEY and not flying_mode and not mouse_captured:
-        if placing_mode == "barracks":
-            placing_mode = None
-        else:
-            _begin_build_mode("barracks")
-    elif key == TOWER_PLACE_KEY and not flying_mode and not mouse_captured:
-        if placing_mode == "tower":
-            placing_mode = None
-        else:
-            _begin_build_mode("tower")
-    elif key == glfw.KEY_ESCAPE:
-        if placing_mode is not None:
-            placing_mode = None
-        elif flying_mode:
-            set_flying_mode(win, False)
-        elif mouse_captured:
-            release_mouse_look(win)
-        else:
-            glfw.set_window_should_close(win, True)
-    elif key == glfw.KEY_M:
-        use_center_warp = not use_center_warp
-        if mouse_captured:
-            engage_mouse_look(win)
-    elif key == glfw.KEY_G and not flying_mode:
-        cx, cy = window_center(win)
-        origin, ray_dir = ray_from_screen(cam_pos, yaw, pitch, glfw.get_window_size(win), cx, cy)
-        pick_single_entity_ray(camp, camp.towers, origin, ray_dir, CAMP_ORIGIN, additive=(mods & glfw.MOD_CONTROL) != 0)
-    elif key == glfw.KEY_C and not flying_mode:
-        clear_all_selection(camp)
-    elif key == glfw.KEY_X:
-        camp.stop_selected()
-    elif key == glfw.KEY_O:
-        paused = not paused
-    elif key == glfw.KEY_ENTER and camp.state != "playing":
-        camp.reset()
-        clear_all_selection(camp)
-        placing_mode = None
-    elif key == glfw.KEY_P:
-        save_requested = True
-
-
-glfw.set_mouse_button_callback(window, on_mouse_button)
-glfw.set_cursor_pos_callback(window, on_cursor_pos)
-glfw.set_key_callback(window, on_key)
-
-
-def save_screenshot(width, height, path):
-    glPixelStorei(GL_PACK_ALIGNMENT, 1)
-    pixels = glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE)
-    image = Image.frombytes("RGBA", (width, height), pixels).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-    image.convert("RGB").save(path)
-    print("Saved:", path)
-
-
-stride = 9 * 4
-pos_loc = glGetAttribLocation(program, "position")
-norm_loc = glGetAttribLocation(program, "normal")
-col_loc = glGetAttribLocation(program, "color")
-mvp_loc = glGetUniformLocation(program, "mvp")
-model_loc = glGetUniformLocation(program, "u_model")
-
-
-def set_model_matrix(mat):
-    glUniformMatrix4fv(model_loc, 1, GL_FALSE, (ctypes.c_float * 16)(*mat))
-
-
-def draw_vbo(vbo, count):
-    if count <= 0:
-        return
+def upload(verts):
+    vbo = glGenBuffers(1)
     glBindBuffer(GL_ARRAY_BUFFER, vbo)
-    for loc, off in ((pos_loc, 0), (norm_loc, 12), (col_loc, 24)):
+    glBufferData(GL_ARRAY_BUFFER, struct.pack("%sf" % len(verts), *verts), GL_STATIC_DRAW)
+    return vbo, len(verts)//9
+
+college = upload(campus.build_college())
+ground = upload(campus.build_ground())
+oak = upload(build_oak_tree(1.65))
+gates = [upload(campus.build_gate_leaf(-4, 0)), upload(campus.build_gate_leaf(0, 4))]
+plane_body = upload(build_airframe())
+cockpit_body = upload(build_airframe(canopy=False))
+airfield = upload(build_airfield())
+plane_prop = upload(build_propeller())
+plane = Aircraft()
+
+hill_mesh = upload(hills.build())
+forest_mesh = upload(forest.build())
+pine_meshes = [upload(forest.build_pine(i)) for i in (1, 2, 3)]
+leaf_mesh = upload(forest.build_broadleaf())
+tree_chunks = [(cx, cz, members, upload(low)) for cx, cz, members, low in
+               forest.chunks([(x, hills.height(x, z)-.3, z, s*.8) for x, z, s in hills.PINES])]
+deer_meshes = [upload(v) for v in forest.build_deer()]
+view_dir, view_pos = (0.0, 0.0, 1.0), (0.0, 0.0, 0.0)
+
+def placed(x, y, z, yaw=0.0, s=1.0):
+    c, n = math.cos(yaw)*s, math.sin(yaw)*s
+    return [c,0,-n,0, 0,s,0,0, n,0,c,0, x,y,z,1]
+
+def joint(x, y, z, a):
+    c, s = math.cos(a), math.sin(a)
+    return [1,0,0,0, 0,c,s,0, 0,-s,c,0, x,y,z,1]
+
+def draw_forest():
+    ex, ez = view_pos[0], view_pos[2]
+    for cx, cz, members, low in tree_chunks:
+        dx, dz = cx-ex, cz-ez
+        dist = math.hypot(dx, dz)
+        if dist > 45 and dx*view_dir[0] + dz*view_dir[2] < -20 and abs(view_dir[1]) < .5:
+            continue
+        if dist > 48:
+            draw(low)
+        else:
+            for x, y, z, s, pine in members:
+                mesh = pine_meshes[int(x) % 3] if pine else leaf_mesh
+                draw(mesh, model=placed(x, y, z, x*7 % 6.28, s))
+    body, doe, stag, upper, lower = deer_meshes
+    for d in forest.DEER:
+        if math.hypot(d.x-ex, d.z-ez) > 140:
+            continue
+        run = min(1.0, d.speed/5)
+        root = placed(d.x, 1.12 + abs(math.sin(d.phase))*.14*run, d.z, math.pi/2-d.heading)
+        draw(body, model=root)
+        nod = math.sin(glfw.get_time()*5 + d.x)*.07 if d.state == "graze" else 0.0
+        draw(stag if d.stag else doe, model=mul(root, joint(0, .14, .52, d.neck*1.55 + nod)))
+        for i, (lx, lz) in enumerate(((-.17,.45), (.17,.45), (-.17,-.48), (.17,-.48))):
+            step = d.phase + (0, math.pi, math.pi, 0)[i]
+            if d.speed > 3:
+                step = d.phase + (0 if i < 2 else 2.2)
+            moving = min(1.0, d.speed)
+            hip = mul(root, joint(lx, -.08, lz, math.sin(step)*(.4+.4*run)*moving))
+            draw(upper, model=hip)
+            bend = max(0.0, math.cos(step))*(.7+.6*run)*moving
+            draw(lower, model=mul(hip, joint(0, -.49, 0, bend)))
+
+swimming, depth = False, 0.0
+sea_mesh, water_mesh = upload(sea.build()), upload(sea.build_water())
+ship_mesh, gangway_mesh, wake_mesh = upload(sea.build_ship()), upload(sea.build_gangway()), upload(sea.build_wake())
+ship = sea.SHIP
+car_mesh, wheel_mesh, car = upload(build_car()), upload(build_wheel()), Car()
+
+def draw_car():
+    left, up, fwd = basis(car.yaw, car.pitch, car.roll)
+    body = frame_matrix((car.x, car.y, car.z), left, up, fwd)
+    glUniform1f(gloss_loc, 1.0)
+    draw(car_mesh, model=body)
+    for i, (wx, wz) in enumerate(WHEELS):
+        c, s = math.cos(-car.steer if i < 2 else 0), math.sin(-car.steer if i < 2 else 0)
+        a, b = math.cos(car.spin), math.sin(car.spin)
+        turn = [c,0,-s,0, 0,1,0,0, s,0,c,0, wx,.42,wz,1]
+        draw(wheel_mesh, model=mul(body, mul(turn, [1,0,0,0, 0,a,b,0, 0,-b,a,0, 0,0,0,1])))
+
+sky_mesh = upload(hills.build_sky())
+flash_mesh = upload(W.build_flash())
+
+class FarOak(OakMeshBuilder):
+    def leaf(self, pos, direction, size):
+        self.leaf_index += 1
+        if self.leaf_index % 4 == 0:
+            x, y, z = pos
+            self.quad((x-.3,y,z), (x,y+.25,z-.1), (x+.3,y,z), (x,y-.1,z+.3), self.leaf_colors[self.leaf_index//4 % 5])
+    def cylinder(self, start, end, r1, r2, color, sides=10):
+        super().cylinder(start, end, r1, r2, color, 4)
+
+far = FarOak(1.65)
+far.cylinder((0,0,0), (0,3.8,0), .23, .12, far.bark)
+for k in range(8):
+    far.grow((0, 1.8+k%3*.65, 0), (math.cos(k*.785)*.82, .57, math.sin(k*.785)*.82), 1.5, .09, 3)
+far_oak = upload(far.vertices)
+gun_meshes = {k: upload(W.build_gun(k)) for k in W.GUNS}
+beam = upload(W.build_dot())
+guns = W.Weapons()
+
+def frame_matrix(pos, right, up, fwd, sx=1, sy=1, sz=1):
+    return [*(v*sx for v in right),0, *(v*sy for v in up),0, *(v*sz for v in fwd),0, *pos,1]
+
+def moved(x, y, z):
+    return [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]
+
+locs = [glGetAttribLocation(program, n) for n in ("position", "normal", "color")]
+mvp_loc, light_loc, model_loc, off_loc, eye_loc = [
+    glGetUniformLocation(program, n) for n in ("mvp", "light", "model", "offset", "eye")
+]
+gloss_loc = glGetUniformLocation(program, "gloss")
+time_loc = glGetUniformLocation(program, "time")
+
+def matrix(loc, m):
+    glUniformMatrix4fv(loc, 1, GL_FALSE, (ctypes.c_float*16)(*m))
+
+def draw(mesh, offset=(0, 0, 0), model=IDENT):
+    vbo, count = mesh
+    matrix(model_loc, model)
+    glUniform3f(off_loc, *offset)
+    glBindBuffer(GL_ARRAY_BUFFER, vbo)
+    for i, loc in enumerate(locs):
         if loc >= 0:
             glEnableVertexAttribArray(loc)
-            glVertexAttribPointer(loc, 3, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(off))
+            glVertexAttribPointer(loc, 3, GL_FLOAT, False, 36, ctypes.c_void_p(i*12))
     glDrawArrays(GL_TRIANGLES, 0, count)
 
+LIGHT0_POS = (ctypes.c_float * 4)(0.35, 0.8, 0.5, 0.0)
+LIGHT0_DIFF = (ctypes.c_float * 4)(0.85, 0.82, 0.78, 1.0)
+LIGHT0_AMB = (ctypes.c_float * 4)(0.35, 0.35, 0.35, 1.0)
+MODEL_AMB = (ctypes.c_float * 4)(0.45, 0.45, 0.45, 1.0)
 
-def bind_and_draw(vbo, verts, usage=GL_DYNAMIC_DRAW):
-    count = len(verts) // 9
-    if count == 0:
+def draw_human(h, proj_m, view_m):
+    glUseProgram(0)
+    for loc in locs:
+        if loc >= 0:
+            glDisableVertexAttribArray(loc)
+    glBindBuffer(GL_ARRAY_BUFFER, 0)
+    glDisable(GL_TEXTURE_2D)
+    glEnable(GL_LIGHTING)
+    glEnable(GL_LIGHT0)
+    glEnable(GL_NORMALIZE)
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, MODEL_AMB)
+    glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE)
+    glLightfv(GL_LIGHT0, GL_POSITION, LIGHT0_POS)
+    glLightfv(GL_LIGHT0, GL_DIFFUSE, LIGHT0_DIFF)
+    glLightfv(GL_LIGHT0, GL_AMBIENT, LIGHT0_AMB)
+    glEnable(GL_COLOR_MATERIAL)
+    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE)
+    glMatrixMode(GL_PROJECTION)
+    glPushMatrix()
+    glLoadMatrixf((ctypes.c_float * 16)(*proj_m))
+    glMatrixMode(GL_MODELVIEW)
+    glPushMatrix()
+    glLoadMatrixf((ctypes.c_float * 16)(*view_m))
+    h.draw()
+    glPopMatrix()
+    glMatrixMode(GL_PROJECTION)
+    glPopMatrix()
+    glMatrixMode(GL_MODELVIEW)
+    glDisable(GL_COLOR_MATERIAL)
+    glDisable(GL_LIGHTING)
+    glDisable(GL_NORMALIZE)
+    glUseProgram(program)
+
+def scene(with_plane=True):
+    glUniform1f(gloss_loc, 0.0)
+    draw(airfield)
+    draw(ground)
+    draw(college)
+    draw(hill_mesh)
+    draw(sea_mesh)
+    draw(forest_mesh)
+    draw_forest()
+    glUniform1f(time_loc, glfw.get_time())
+    glUniform1f(gloss_loc, 2.0)
+    draw(water_mesh)
+    glUniform1f(gloss_loc, 0.0)
+    for tx, tz in campus.TREES:
+        draw(oak if math.hypot(tx-px, tz-pz) < 45 else far_oak, (tx, 0, tz))
+    slide = campus.gate_open * 3.9
+    draw(gates[0], (-slide, 0, 0))
+    draw(gates[1], (slide, 0, 0))
+    if with_plane:
+        draw(ship_mesh, model=ship.matrix())
+        if ship.docked:
+            draw(gangway_mesh)
+        elif abs(ship.speed) > 1.5:
+            draw(wake_mesh, model=ship.matrix())
+        draw_car()
+        glUniform1f(gloss_loc, 0.0)
+        pm = plane_matrix(plane)
+        glUniform1f(gloss_loc, 1.0)
+        draw(cockpit_body if plane.occupied and not chase_cam else plane_body, model=pm)
+        draw(plane_prop, offset=(0.0, 0.0, 4.35), model=mul(pm, rot_z(plane.prop_angle)))
+
+px, pz, foot = 0.0, 52.0, 0.0
+yaw, pitch = -90.0, 8.0
+last_mouse, save, chase_cam = None, False, False
+look_offset_yaw = 0.0
+cam_yaw = 0.0
+
+def on_key(win, key, sc, action, mods):
+    global save, last_mouse, chase_cam, px, pz, foot, yaw, pitch, look_offset_yaw, eye_y, depth, swimming
+    if action != glfw.PRESS:
         return
-    raw = struct.pack("<%sf" % len(verts), *verts)
-    glBindBuffer(GL_ARRAY_BUFFER, vbo)
-    glBufferData(GL_ARRAY_BUFFER, raw, usage)
-    draw_vbo(vbo, count)
+    if key == glfw.KEY_P:
+        save = True
+    elif key == glfw.KEY_V:
+        chase_cam = not chase_cam
+    elif key == glfw.KEY_R and car.occupied:
+        car.reset()
+    elif key == glfw.KEY_R:
+        plane.reset() if plane.occupied else guns.reload()
+    elif key in (glfw.KEY_1, glfw.KEY_2):
+        guns.kind = 1 if key == glfw.KEY_1 else 2
+    elif key == glfw.KEY_J and not ship.occupied and ship.aboard(px, pz, foot):
+        lx = max(-266, min(-244, ship.local(px, pz)[0]))
+        px, pz = ship.world(lx, 99.5)
+        foot = 0.0
+    elif key == glfw.KEY_G and swimming and math.hypot(px-ship.world(-255, 91)[0], pz-ship.world(-255, 91)[1]) < 18:
+        px, pz = ship.world(-253, 88.5)
+        foot, eye_y, depth, swimming = sea.DECK, sea.DECK+1.65, 0.0, False
+    elif key == glfw.KEY_G:
+        if ship.occupied:
+            ship.occupied, ship.speed, ship.rudder = False, 0.0, 0.0
+            if math.hypot(ship.x-sea.HOME[0], ship.z-sea.HOME[1]) < 30:
+                ship.dock()
+            px, pz = ship.world(-253, 88.5)
+            foot, eye_y = sea.DECK, sea.DECK + 1.65
+            yaw, pitch = math.degrees(ship.heading), 0.0
+        elif not plane.occupied and not car.occupied and ship.aboard(px, pz, foot):
+            ship.occupied, chase_cam = True, True
+            look_offset_yaw = 0.0
+        elif car.occupied:
+            if abs(car.speed) < 2:
+                for side in (2.2, -2.2):
+                    nx, _, nz = car.local(side, 0, 0)
+                    if not campus.blocked(nx, nz, car.y):
+                        car.occupied, car.speed = False, 0.0
+                        px, pz, foot = nx, nz, car.y
+                        yaw, pitch = math.degrees(car.yaw), 0.0
+                        break
+        elif not plane.occupied and math.hypot(px-car.x, pz-car.z) < 4.5 and abs(foot-car.y) < 2:
+            car.occupied, chase_cam = True, True
+        elif plane.occupied:
+            if not plane.on_ground or plane.speed > 3:
+                plane.message = "Land and stop before getting out."
+                return
+            plane.occupied = False
+            chase_cam = False
+            look_offset_yaw = 0.0
+            px, pz = plane.exit_pos()
+            foot = campus.floor_height(px, pz, 0.0)
+            yaw, pitch = math.degrees(plane.yaw), 0.0
+        elif math.hypot(px - plane.pos[0], pz - plane.pos[2]) < 10.0:
+            plane.occupied = True
+            plane.message = ""
+            chase_cam = True
+            last_mouse = None
+            look_offset_yaw = 0.0
+    elif key == glfw.KEY_ESCAPE:
+        if glfw.get_input_mode(win, glfw.CURSOR) == glfw.CURSOR_DISABLED:
+            glfw.set_input_mode(win, glfw.CURSOR, glfw.CURSOR_NORMAL)
+        else:
+            glfw.set_window_should_close(win, True)
 
+clicked = False
 
-tree_vertices = build_oak_tree()
-tree_vertex_count = len(tree_vertices) // 9
-tree_vbo = glGenBuffers(1)
-glBindBuffer(GL_ARRAY_BUFFER, tree_vbo)
-glBufferData(GL_ARRAY_BUFFER, struct.pack("<%sf" % len(tree_vertices), *tree_vertices), GL_STATIC_DRAW)
+def on_click(win, button, action, mods):
+    global last_mouse, clicked
+    if glfw.get_input_mode(win, glfw.CURSOR) == glfw.CURSOR_DISABLED:
+        clicked = button == glfw.MOUSE_BUTTON_LEFT and action == glfw.PRESS
+        return
+    glfw.set_input_mode(win, glfw.CURSOR, glfw.CURSOR_DISABLED)
+    last_mouse = None
 
-land_verts, water_cells = build_terrain_parts()
-land_vertex_count = len(land_verts) // 9
-land_vbo = glGenBuffers(1)
-glBindBuffer(GL_ARRAY_BUFFER, land_vbo)
-glBufferData(GL_ARRAY_BUFFER, struct.pack("<%sf" % len(land_verts), *land_verts), GL_STATIC_DRAW)
-
-water_vbo = glGenBuffers(1)
-camp_vbo = glGenBuffers(1)
-last_water_t = last_camp_t = -1.0
-water_vertex_count = camp_vertex_count = 0
-
-unit_vbo = glGenBuffers(1)
-building_vbo = glGenBuffers(1)
-barracks_mesh_cache = {}
-last_barracks_grade_t = -1.0
-
-fire_vbo = glGenBuffers(1)
-selection_vbo = glGenBuffers(1)
-ghost_vbo = glGenBuffers(1)
-
+glfw.set_key_callback(window, on_key)
+glfw.set_mouse_button_callback(window, on_click)
+glfw.set_input_mode(window, glfw.CURSOR, glfw.CURSOR_DISABLED)
 glEnable(GL_DEPTH_TEST)
-glDisable(GL_CULL_FACE)
-glClearColor(0.72, 0.84, 0.92, 1.0)
+glClearColor(.62, .78, .95, 1)
 
-start_time = last_time = glfw.get_time()
+sun_yaw, sun_pitch = math.atan2(-.5, -.35), -math.asin(.8/math.sqrt(.35**2+.8**2+.5**2))
+far_eye = (35, 80, 60)
+ortho = [1/75,0,0,0, 0,1/75,0,0, 0,0,-1/110,0, 0,0,-1,1]
+light = mul(ortho, view_matrix(far_eye, sun_yaw, sun_pitch))
+tex = glGenTextures(1)
+glBindTexture(GL_TEXTURE_2D, tex)
+glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 4096, 4096, 0, GL_DEPTH_COMPONENT, GL_FLOAT, None)
+for k, v in ((GL_TEXTURE_MIN_FILTER, GL_NEAREST), (GL_TEXTURE_MAG_FILTER, GL_NEAREST),
+             (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)):
+    glTexParameteri(GL_TEXTURE_2D, k, v)
+fbo = glGenFramebuffers(1)
+glBindFramebuffer(GL_FRAMEBUFFER, fbo)
+glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 0)
+glDrawBuffer(GL_NONE)
+glReadBuffer(GL_NONE)
+glBindTexture(GL_TEXTURE_2D, 0)
+glViewport(0, 0, 4096, 4096)
+glClear(GL_DEPTH_BUFFER_BIT)
+matrix(mvp_loc, light)
+matrix(light_loc, light)
+scene(False)
+glBindFramebuffer(GL_FRAMEBUFFER, 0)
+glDrawBuffer(GL_BACK)
+glReadBuffer(GL_BACK)
+glBindTexture(GL_TEXTURE_2D, tex)
+last, eye_y, title_timer = glfw.get_time(), 1.65, 0.0
 
 while not glfw.window_should_close(window):
-    now = glfw.get_time()
-    dt = min(now - last_time, 0.1)
-    elapsed = now - start_time
-    last_time = now
     glfw.poll_events()
+    now = glfw.get_time()
+    dt, last = min(now-last, .1), now
+    mouse = glfw.get_cursor_pos(window)
+    cursor_locked = glfw.get_input_mode(window, glfw.CURSOR) == glfw.CURSOR_DISABLED
 
-    front, right, _up = camera_basis(yaw, pitch, world_up)
-    flat_front = unit((math.cos(math.radians(yaw)), 0.0, math.sin(math.radians(yaw))))
-    sprint = 2.0 if glfw.get_key(window, glfw.KEY_LEFT_SHIFT) == glfw.PRESS else 1.0
-    speed = (fly_speed if flying_mode else move_speed) * sprint
-    move_dir = front if flying_mode else flat_front
-
-    for key, vec, sign in (
-        (glfw.KEY_W, move_dir, 1.0),
-        (glfw.KEY_S, move_dir, -1.0),
-        (glfw.KEY_D, right, 1.0),
-        (glfw.KEY_A, right, -1.0),
-    ):
-        if glfw.get_key(window, key) == glfw.PRESS:
-            cam_pos = [cam_pos[i] + vec[i] * speed * dt * sign for i in range(3)]
-    if glfw.get_key(window, glfw.KEY_SPACE) == glfw.PRESS or glfw.get_key(window, glfw.KEY_E) == glfw.PRESS:
-        cam_pos[1] += speed * dt
-    if glfw.get_key(window, glfw.KEY_Q) == glfw.PRESS:
-        cam_pos[1] -= speed * dt
-
-    cam_pos[0] = max(-30.0, min(30.0, cam_pos[0]))
-    cam_pos[1] = max(1.5, min(40.0, cam_pos[1]))
-    cam_pos[2] = max(-30.0, min(30.0, cam_pos[2]))
-
-    tree_break_prog = update_game(camp, 0.0 if paused else dt)
-    win_size = glfw.get_window_size(window)
-    camp.update_hover(mouse_captured or flying_mode or (placing_mode is not None), cam_pos, yaw, pitch, win_size)
-
-    fb_w, fb_h = glfw.get_framebuffer_size(window)
-    fb_w, fb_h = max(1, fb_w), max(1, fb_h)
-    view = look_at(tuple(cam_pos), add(tuple(cam_pos), front), world_up)
-    projection = perspective(math.radians(42), fb_w / fb_h, 0.1, 100.0)
-    current_mvp = matmul(projection, view)
-
-    glUniformMatrix4fv(mvp_loc, 1, GL_FALSE, (ctypes.c_float * 16)(*current_mvp))
-    glViewport(0, 0, fb_w, fb_h)
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-
-    set_model_matrix(MAT4_IDENTITY)
-    draw_vbo(land_vbo, land_vertex_count)
-
-    if elapsed - last_water_t >= 0.05:
-        last_water_t = elapsed
-        water_verts = build_water_vertices(water_cells, t=elapsed)
-        water_vertex_count = len(water_verts) // 9
-        if water_vertex_count > 0:
-            glBindBuffer(GL_ARRAY_BUFFER, water_vbo)
-            glBufferData(GL_ARRAY_BUFFER, struct.pack("<%sf" % len(water_verts), *water_verts), GL_DYNAMIC_DRAW)
-    draw_vbo(water_vbo, water_vertex_count)
-
-    camp_team = "player"
-    if elapsed - last_camp_t >= 0.08:
-        last_camp_t = elapsed
-        camp_verts = apply_building_trim_team_color(
-            build_camp(origin=CAMP_ORIGIN, yaw=CAMP_YAW, t=elapsed),
-            team=camp_team,
-            kind="camp",
-            strength=0.35,
-        )
-        camp_vertex_count = len(camp_verts) // 9
-        if camp_vertex_count > 0:
-            glBindBuffer(GL_ARRAY_BUFFER, camp_vbo)
-            glBufferData(GL_ARRAY_BUFFER, struct.pack("<%sf" % len(camp_verts), *camp_verts), GL_DYNAMIC_DRAW)
-    draw_vbo(camp_vbo, camp_vertex_count)
-
-    for i, tr in enumerate(camp.trees):
-        if not tr.visible:
-            continue
-        fall_deg = ease_out_cubic(tree_break_prog[i]) * 88.0 if tr.breaking else 0.0
-        scale = 1.0 - 0.35 * (tree_break_prog[i] ** 2) if tr.breaking else 1.0
-        set_model_matrix(make_tree_model_matrix(tr.origin, fall_angle_deg=fall_deg, fall_yaw_deg=tr.fall_yaw, scale=scale))
-        draw_vbo(tree_vbo, tree_vertex_count)
-
-    set_model_matrix(MAT4_IDENTITY)
-
-    selection_verts = []
-
-    def ring(x, z, radius):
-        selection_verts.extend(build_selection_circle((x, z), radius=radius, y=max(0.0, terrain_height(x, z)) + 0.08))
-
-    unit_verts = []
-    for u in camp.units + camp.enemies:
-        if u.role == "worker":
-            if not u.alive:
-                continue
-            raw = build_worker(make_worker_pose(u, elapsed, moving=u.moving, gather=u.progress))
+    held = lambda k: glfw.get_key(window, k) == glfw.PRESS
+    campus.parked_car = None if car.occupied else (car.x, car.z)
+    if ship.occupied:
+        if cursor_locked and last_mouse:
+            look_offset_yaw += (mouse[0]-last_mouse[0])*.004
+        last_mouse = mouse
+        plane.update(dt)
+        ship.update(dt, float(held(glfw.KEY_W) or held(glfw.KEY_UP)) - float(held(glfw.KEY_S) or held(glfw.KEY_DOWN)),
+                    float(held(glfw.KEY_D) or held(glfw.KEY_RIGHT)) - float(held(glfw.KEY_A) or held(glfw.KEY_LEFT)))
+        px, pz, foot = ship.x, ship.z, sea.DECK
+        a = ship.heading + look_offset_yaw
+        if chase_cam:
+            left, up, fwd = basis(a, -.3, 0)
+            cam_eye = [(ship.x, 4.0, ship.z)[i] - fwd[i]*42 for i in range(3)]
         else:
-            pose = make_warrior_pose(u, elapsed, moving=u.moving, attack=u.progress)
-            pose.death = min(1.0, u.dead_time / 0.7)
-            raw = build_warrior(pose)
-        unit_verts.extend(apply_unit_dress_team_color(raw, team=u.team, base_y=u.pos[1] - 1.0))
-    bind_and_draw(unit_vbo, unit_verts)
-    for u in camp.selected_units:
-        ring(u.pos[0], u.pos[2], 0.75)
+            left, up, fwd = basis(a, -.08, 0)
+            bx, bz = ship.world(-250.8, 91)
+            cam_eye = (bx, sea.DECK+5.8, bz)
+        view = look_at_basis(cam_eye, tuple(-v for v in left), up, fwd)
+    elif car.occupied:
+        last_mouse = mouse
+        plane.update(dt)
+        gas = float(held(glfw.KEY_W) or held(glfw.KEY_UP)) - float(held(glfw.KEY_S) or held(glfw.KEY_DOWN))
+        turn = float(held(glfw.KEY_D) or held(glfw.KEY_RIGHT)) - float(held(glfw.KEY_A) or held(glfw.KEY_LEFT))
+        for _ in range(10):
+            car.update(dt/10, gas, turn, held(glfw.KEY_SPACE), [(plane.pos[0], plane.pos[2], 2.0)])
+        px, pz, foot = car.x, car.z, car.y
+        eye_y = foot + 1.65
+        turn_to = math.atan2(math.sin(car.yaw-cam_yaw), math.cos(car.yaw-cam_yaw))
+        cam_yaw += turn_to*min(1.0, dt*5)
+        if chase_cam:
+            left, up, fwd = basis(cam_yaw, car.pitch*.7 - .24, 0)
+            cam_eye = [(car.x, car.y+1.2, car.z)[i] - fwd[i]*8.5 for i in range(3)]
+            cam_eye[1] = max(cam_eye[1], hills.height(cam_eye[0], cam_eye[2]) + .6)
+        else:
+            left, up, fwd = basis(car.yaw, car.pitch, car.roll)
+            cam_eye = car.local(0, 1.35, .9)
+        view = look_at_basis(cam_eye, tuple(-v for v in left), up, fwd)
+    elif plane.occupied:
+        if cursor_locked and last_mouse:
+            look_offset_yaw += (mouse[0] - last_mouse[0]) * 0.004
+        last_mouse = mouse
+        if not held(glfw.KEY_C):
+            look_offset_yaw *= max(0.0, 1.0 - dt * 3.0)
+        axis = lambda pos, neg: float(held(pos)) - float(held(neg))
+        for _ in range(4):
+            plane.update(dt / 4, axis(glfw.KEY_W, glfw.KEY_S),
+                         held(glfw.KEY_B) or held(glfw.KEY_SPACE),
+                         axis(glfw.KEY_UP, glfw.KEY_DOWN), axis(glfw.KEY_RIGHT, glfw.KEY_LEFT),
+                         axis(glfw.KEY_D, glfw.KEY_A))
+        px, py, pz = plane.pos
+        foot = max(0.0, py - plane.ground_y)
+        if chase_cam:
+            turn = math.atan2(math.sin(plane.yaw - cam_yaw), math.cos(plane.yaw - cam_yaw))
+            cam_yaw += turn * min(1.0, dt * 4)
+            a, b = cam_yaw + look_offset_yaw, plane.pitch * 0.6 - 0.22
+            left, up, fwd = basis(a, b, 0)
+            cam_eye = [plane.pos[i] - fwd[i] * 15 + (0, 1.0, 0)[i] for i in range(3)]
+            cam_eye[1] = max(0.6, cam_eye[1])
+        else:
+            left, up, fwd = basis(plane.yaw + look_offset_yaw, plane.pitch, plane.roll)
+            cam_eye = plane.cockpit_pos()
+            cam_yaw = plane.yaw
+        view = look_at_basis(cam_eye, tuple(-v for v in left), up, fwd)
+    else:
+        if cursor_locked and last_mouse:
+            yaw += (mouse[0] - last_mouse[0]) * 0.12
+            pitch = max(-85, min(85, pitch - (mouse[1] - last_mouse[1]) * 0.12))
+        last_mouse = mouse
+        plane.update(dt)
+        fwd, side = held(glfw.KEY_W) - held(glfw.KEY_S), held(glfw.KEY_D) - held(glfw.KEY_A)
+        swimming = sea.in_water(px, pz, foot, depth)
+        pace = (4.0 if held(glfw.KEY_LEFT_SHIFT) else 2.2) if swimming else (7 if held(glfw.KEY_LEFT_SHIFT) else 3.5)
+        step = pace * dt / (math.hypot(fwd, side) or 1)
+        a = math.radians(yaw)
+        px, pz, foot = campus.move(px, pz, foot, (math.cos(a)*fwd - math.sin(a)*side)*step,
+                                   (math.sin(a)*fwd + math.cos(a)*side)*step)
+        px, pz = (max(-690, min(560, px)), pz if px < -227 else max(-380, min(370 if px > 232 else 233, pz)))
+        eye_y += (foot + 1.65 - eye_y) * min(1, dt * 14)
+        if swimming:
+            dive = float(held(glfw.KEY_Q) or held(glfw.KEY_LEFT_CONTROL)) - float(held(glfw.KEY_SPACE))
+            depth = max(0.0, min(6.8, depth + dive*2.5*dt))
+            eye_y = -.1 - depth + (math.sin(now*2.2)*.06 if depth < .3 else 0)
+        else:
+            depth = 0.0
+        cam_eye = (px, eye_y, pz)
+        view = view_matrix(cam_eye, math.radians(yaw), math.radians(pitch))
 
-    if elapsed - last_barracks_grade_t >= 0.08:
-        last_barracks_grade_t = elapsed
-        barracks_mesh_cache.clear()
+    view_dir, view_pos = (-view[2], -view[6], -view[10]), tuple(cam_eye)
+    for d in forest.DEER:
+        d.update(dt, px, pz)
+    guns.update(dt)
+    armed = not (plane.occupied or car.occupied or ship.occupied or swimming)
+    trigger = clicked or (cursor_locked and glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
+                          and (plane.occupied or W.GUNS[guns.kind][3]))
+    clicked = False
+    if armed and trigger:
+        left, up, fwd = basis(math.radians(yaw), math.radians(pitch), 0)
+        guns.shoot(cam_eye, fwd)
+    elif plane.occupied and not plane.on_ground and (trigger or held(glfw.KEY_F)):
+        guns.shoot(plane.local_to_world((0, 0, 5)), basis(plane.yaw, plane.pitch, 0)[2], flying=True)
 
-    for i, b in enumerate(camp.barracks_list):
-        if not b.visible:
-            continue
-        key = (b.origin, b.state)
-        if key not in barracks_mesh_cache:
-            graded = apply_building_trim_team_color(
-                build_barracks(origin=b.origin, yaw=BARRACKS_YAW, t=elapsed), base_y=b.origin[1])
-            if b.state == "under_construction":
-                graded = dim_vertices(graded, factor=0.58)
-            barracks_mesh_cache[key] = graded
-        bind_and_draw(building_vbo, barracks_mesh_cache[key])
-        if i in camp.selected_barracks_indices:
-            ring(b.origin[0], b.origin[2], b.radius + 0.35)
-        if b.burning:
-            bind_and_draw(fire_vbo, build_barracks_damage_fire(b.origin, BARRACKS_YAW, elapsed, b.hp / b.max_hp))
+    title_timer += dt
+    if title_timer >= 0.15:
+        title_timer = 0.0
+        if ship.occupied:
+            glfw.set_window_title(window, f"{BASE_TITLE} | SHIP {abs(ship.speed)*1.94:4.1f} knots | W/S throttle, A/D rudder, V view, mouse look, G leave helm (docks if near the pier)")
+        elif car.occupied:
+            glfw.set_window_title(window, f"{BASE_TITLE} | CAR {abs(car.speed)*3.6:3.0f} km/h | W/S gas, brake/reverse, A/D steer, Space handbrake, V view, R reset, G exit")
+        elif swimming:
+            glfw.set_window_title(window, f"{BASE_TITLE} | SWIMMING depth {depth:3.1f} m | WASD swim, Shift faster, Q/Ctrl dive, Space rise, G climb aboard (near ship)")
+        elif plane.occupied:
+            mode = "CHASE" if chase_cam else "COCKPIT"
+            glfw.set_window_title(
+                window,
+                f"{BASE_TITLE} | {mode} | THR {int(plane.throttle*100)}% | SPD {plane.speed:4.1f} | ALT {plane.pos[1]:5.1f} | Arrows fly, W/S power, A/D rudder, Space brake, V view, R reset, F/click fire, G exit {plane.message}",
+            )
+        else:
+            near_plane = math.hypot(px - plane.pos[0], pz - plane.pos[2]) < 10.0
+            hint = " | G to sail, J to jump in" if ship.aboard(px, pz, foot) else " | Press G to drive" if math.hypot(px-car.x, pz-car.z) < 4.5 else " | Press G to board aircraft" if near_plane else ""
+            gun_info = f" | {W.GUNS[guns.kind][0]} {guns.ammo[guns.kind]} | 1/2 gun, R reload, click fire, right-click aim"
+            glfw.set_window_title(window, f"{BASE_TITLE} | WASD walk, Shift run, P save, Esc{hint}{gun_info} {plane.message}")
 
-    for i, tw in enumerate(camp.towers):
-        mesh = apply_building_trim_team_color(
-            build_guard_tower(origin=tw.origin, t=elapsed), kind="tower", strength=0.45, base_y=tw.origin[1])
-        bind_and_draw(building_vbo, mesh)
-        if i in camp.selected_tower_indices:
-            ring(tw.origin[0], tw.origin[2], tw.radius + 0.25)
+    near = abs(px) < 7 and abs(pz - 40) < (18 if car.occupied else 7) and foot < 1
+    campus.gate_open = max(0, min(1, campus.gate_open + (dt if near else -dt) * 0.8))
 
-    arrow_verts = []
-    for a, b, _ in camp.arrows:
-        for p in ((a[0], a[1] + 0.07, a[2]), (a[0], a[1] - 0.07, a[2]), b):
-            arrow_verts.extend((*p, 0.0, 1.0, 0.0, 1.0, 0.9, 0.55))
-    bind_and_draw(fire_vbo, arrow_verts)
+    w, h = glfw.get_framebuffer_size(window)
+    w, h = max(w, 1), max(h, 1)
+    aiming = armed and glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_RIGHT) == glfw.PRESS
+    guns.aim += (float(aiming) - guns.aim) * min(1.0, dt * 12)
+    fov = math.radians(65 + (min(plane.speed, 60.0) / 60.0) * 10.0 if plane.occupied else 65.0 - 18*guns.aim)
+    proj = perspective(fov, w/h, .08, 1500)
+    m = mul(proj, view)
+    glViewport(0, 0, w, h)
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+    matrix(mvp_loc, m)
+    glUniform3f(eye_loc, *cam_eye)
+    glDepthMask(GL_FALSE)
+    glUniform1f(gloss_loc, -1.0)
+    draw(sky_mesh, model=moved(*cam_eye))
+    glDepthMask(GL_TRUE)
+    scene()
 
-    if camp.selected_camp:
-        selection_verts.extend(build_selection_circle((CAMP_ORIGIN[0], CAMP_ORIGIN[2]), radius=CAMP_OBSTACLE_RADIUS + 0.35, y=0.3))
-    for i, tr in enumerate(camp.trees):
-        if tr.visible and i in camp.selected_tree_indices:
-            selection_verts.extend(build_selection_circle((tr.origin[0], tr.origin[2]), radius=1.25))
-    if selection_verts:
-        bind_and_draw(selection_vbo, selection_verts)
+    if is_human_visible(girl, cam_eye, view_dir, fov, w / h):
+        girl.update(dt)
+        draw_human(girl, proj, view)
 
-    if placing_mode is not None and not flying_mode and not mouse_captured:
-        origin, ray_dir = ray_from_screen(cam_pos, yaw, pitch, win_size, camp.cursor_pos[0], camp.cursor_pos[1])
-        hit_xz = intersect_ray_terrain(origin, ray_dir)
-        if hit_xz is not None:
-            gx, gz = hit_xz
-            gy = max(0.0, terrain_height(gx, gz))
-            if placing_mode == "barracks":
-                rad, cost = camp.barracks_radius, camp.BARRACKS_COST
-                ghost = build_barracks(origin=(gx, gy, gz), yaw=BARRACKS_YAW, t=elapsed)
-            else:
-                rad, cost = GUARD_TOWER_RADIUS, camp.TOWER_COST
-                ghost = build_guard_tower(origin=(gx, gy, gz), t=elapsed)
-            valid = only_workers_selected(camp) and camp.wood >= cost and camp.can_place(gx, gz, rad)
-            bind_and_draw(selection_vbo, build_ghost_marker((gx, gz), radius=rad, valid=valid, y=gy + 0.1))
-            bind_and_draw(ghost_vbo, dim_vertices(ghost, factor=0.45))
-
-    bars = []
-    things = [(u.pos[0], u.pos[1] + 1.25, u.pos[2], u.hp / u.max_hp, u.team == "enemy")
-              for u in camp.units + camp.enemies if u.alive and (u.hp < u.max_hp or u.team == "enemy")]
-    things += [(b.origin[0], b.origin[1] + 3.0, b.origin[2], b.hp / b.max_hp, False)
-               for b in camp.barracks_list if b.visible and b.hp < b.max_hp]
-    for x, y, z, ratio, enemy in things:
-        screen = project_mvp_to_screen(current_mvp, (x, y, z), win_size)
-        if screen:
-            bars.append((screen[0], screen[1], ratio, enemy))
-    draw_health_bars(win_size, bars, program)
-
-    next_wave = f"next raid: {int(camp.wave_timer)}" if camp.wave < FINAL_WAVE else "final raid!"
-    draw_status(win_size, [f"raid {camp.wave}/{FINAL_WAVE}", next_wave, f"camp hp: {int(camp.camp_hp)}"], program)
-    if camp.state != "playing":
-        title = "victory! the camp stands" if camp.state == "won" else "the camp has fallen"
-        draw_status(win_size, [title, "press enter to play again"], program, centered=True)
-    elif paused:
-        draw_status(win_size, ["paused (o)"], program, centered=True)
-
-    if not flying_mode and not mouse_captured:
-        draw_wood_menu(
-            win_size=win_size, wood=camp.wood, tower_cost=camp.TOWER_COST,
-            barracks_cost=camp.BARRACKS_COST, worker_cost=camp.WORKER_COST, warrior_cost=camp.WARRIOR_COST,
-            worker_count=camp.worker_count, warrior_count=camp.warrior_count,
-            selected_workers=camp.selected_worker_count, selected_barracks=camp.selected_barracks_count,
-            menu_open=menu_open, shader_program=program,
-        )
-        if placing_mode == "barracks":
-            draw_info_panel(win_size, camp.cursor_pos[0], camp.cursor_pos[1], ["new barracks", f"cost: {camp.BARRACKS_COST}w", "rmb: cancel"], program)
-        elif placing_mode == "tower":
-            draw_info_panel(win_size, camp.cursor_pos[0], camp.cursor_pos[1], ["guard tower", f"cost: {camp.TOWER_COST}w", "rmb: cancel"], program)
-        elif camp.hover_mode is not None:
-            draw_tooltip_action(camp.hover_mode, win_size, camp.cursor_pos[0], camp.cursor_pos[1], program)
-        elif not box_selecting and not over_wood_menu(*camp.cursor_pos, menu_open):
-            lines = camp.inspect_lines(cam_pos, yaw, pitch, win_size)
-            if lines:
-                draw_info_panel(win_size, camp.cursor_pos[0], camp.cursor_pos[1], lines, program)
-        if box_selecting:
-            draw_selection_box(win_size, box_start, box_end, program)
-
-    if save_requested:
-        save_screenshot(fb_w, fb_h, OUTPUT)
-        save_requested = False
-
+    glUniform1f(gloss_loc, 0.0)
+    if guns.flash > 0 and guns.tracer:
+        start, d, reach = guns.tracer
+        side = basis(math.atan2(d[2], d[0]), math.asin(d[1]), 0)
+        r = tuple(-v for v in side[0])
+        off = (0, -1.0) if plane.occupied else (.15*(1-guns.aim), -.13+.02*guns.aim)
+        a = [start[i] + r[i]*off[0] + side[1][i]*off[1] + d[i]*1.0 for i in range(3)]
+        b = [start[i] + d[i]*reach - a[i] for i in range(3)]
+        n = math.sqrt(sum(v*v for v in b)) or 1
+        draw(beam, model=frame_matrix(a, r, side[1], [v/n for v in b], .025, .025, n))
+    if armed or (plane.occupied and not plane.on_ground):
+        glClear(GL_DEPTH_BUFFER_BIT)
+        if armed:
+            left, up, fwd = basis(math.radians(yaw), math.radians(pitch), 0)
+            right = tuple(-v for v in left)
+            walk = 1.0 if any(held(k) for k in (glfw.KEY_W, glfw.KEY_A, glfw.KEY_S, glfw.KEY_D)) else .15
+            ads, dip = guns.aim, math.sin(math.pi*guns.reloading)
+            ox = .17*(1-ads) + math.sin(now*5)*.006*walk*(1-ads)
+            oy = -.15*(1-ads) - (.108 if guns.kind == 2 else .083)*ads + abs(math.cos(now*5))*.007*walk - .2*dip
+            oz = .46 - .05*guns.kick
+            grip = [cam_eye[i] + right[i]*ox + up[i]*(oy + .012*guns.kick) + fwd[i]*oz for i in range(3)]
+            glUniform1f(gloss_loc, .35)
+            draw(gun_meshes[guns.kind], model=frame_matrix(grip, right, up, fwd))
+            if guns.flash > 0:
+                tip = [grip[i] + up[i]*.042 + fwd[i]*W.MUZZLE[guns.kind] for i in range(3)]
+                draw(flash_mesh, model=frame_matrix(tip, right, up, fwd))
+            glUniform1f(gloss_loc, 0.0)
+        else:
+            left, up, fwd = basis(plane.yaw, plane.pitch, 0)
+            right = tuple(-v for v in left)
+        origin = plane.local_to_world((0, 0, 5)) if plane.occupied else cam_eye
+        dist = 40 if plane.occupied else 1
+        aim = [origin[i] + fwd[i]*dist for i in range(3)]
+        size = dist*.012
+        draw(beam, model=frame_matrix(aim, right, up, fwd, size, size*.15, .001))
+        draw(beam, model=frame_matrix(aim, right, up, fwd, size*.15, size, .001))
+    if save:
+        glPixelStorei(GL_PACK_ALIGNMENT, 1)
+        px_data = glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE)
+        Image.frombytes("RGB", (w, h), px_data).transpose(Image.Transpose.FLIP_TOP_BOTTOM).save("scene.png")
+        save = False
     glfw.swap_buffers(window)
-
-buffers = [land_vbo, water_vbo, camp_vbo, tree_vbo, fire_vbo, selection_vbo, ghost_vbo, unit_vbo, building_vbo]
-glDeleteBuffers(len(buffers), buffers)
-glDeleteProgram(program)
-glfw.destroy_window(window)
 glfw.terminate()
