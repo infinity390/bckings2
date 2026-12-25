@@ -126,7 +126,7 @@ def _load_human_class():
             spec.loader.exec_module(module)
     return sys.modules[f"{pkg_name}.human"].Human
 
-def is_human_visible(h, eye, fwd, fov_rad, aspect, max_dist=70.0, radius=1.35):
+def is_human_visible(h, eye, fwd, fov_rad, aspect, max_dist=70.0, radius=2.2):
     gx, gy, gz = h.position
     dx, dy, dz = gx - eye[0], (gy + 0.85) - eye[1], gz - eye[2]
     dist = math.sqrt(dx*dx + dy*dy + dz*dz)
@@ -138,8 +138,66 @@ def is_human_visible(h, eye, fwd, fov_rad, aspect, max_dist=70.0, radius=1.35):
     dot = dir_x * fwd[0] + dir_y * fwd[1] + dir_z * fwd[2]
     half_h = 0.5 * fov_rad
     half_w = math.atan(math.tan(half_h) * max(aspect, 1.0))
-    cone_cos = math.cos(max(half_w, half_h) + math.atan2(radius, dist) + 0.15)
+    cone_cos = math.cos(max(half_w, half_h) + math.atan2(radius, dist) + 0.2)
     return dot >= cone_cos
+
+EXIT_PATH = [
+    (-28.75, -10.2),
+    (-29.8, -6.0),
+]
+def update_girl_behavior(h, state, dt, player_x, player_z, player_foot, armed):
+    near = armed and abs(player_foot - h.position[1]) < 2.0 and (
+        math.hypot(player_x - h.position[0], player_z - h.position[2]) < 4.2
+    )
+    if state["phase"] == "squat":
+        if near:
+            state["phase"] = "wave"
+            state["wave_timer"] = 0.0
+            h.play("wave")
+    elif state["phase"] == "wave":
+        state["wave_timer"] += dt
+        if state["wave_timer"] >= 1.8:
+            if state.get("exited"):
+                state["phase"] = "done"
+                state["reWave_armed"] = False
+                h.play("side_leg_raise")
+            else:
+                state["phase"] = "walk_out"
+                state["wp_idx"] = 0
+                h.play("walk")
+    elif state["phase"] == "walk_out":
+        idx = state["wp_idx"]
+        if idx >= len(EXIT_PATH):
+            state["phase"] = "done"
+            state["exited"] = True
+            state["reWave_armed"] = False
+            h.play("idle")
+        else:
+            tx, tz = EXIT_PATH[idx]
+            dx, dz = tx - h.position[0], tz - h.position[2]
+            dist = math.hypot(dx, dz)
+            speed = 2.1
+            if dist <= speed * dt + 0.05:
+                h.position[0], h.position[2] = tx, tz
+                state["wp_idx"] += 1
+                if state["wp_idx"] >= len(EXIT_PATH):
+                    state["phase"] = "done"
+                    state["exited"] = True
+                    state["reWave_armed"] = False
+                    h.play("idle")
+            else:
+                h.position[0] += (dx / dist) * speed * dt
+                h.position[2] += (dz / dist) * speed * dt
+                h.heading = math.degrees(math.atan2(dx, dz))
+    elif state["phase"] == "done":
+        if not near:
+            state["reWave_armed"] = True
+            h.play("idle")
+        elif state.get("reWave_armed", True):
+            state["phase"] = "wave"
+            state["wave_timer"] = 0.0
+            state["reWave_armed"] = False
+            h.play("wave")
 
 if not glfw.init():
     raise RuntimeError("GLFW initialization failed")
@@ -156,12 +214,12 @@ glUseProgram(program)
 Human = _load_human_class()
 girl = Human(position=(-28.75, 0.0, -11.8))
 girl.outfit = "lingerie"
-girl.dressed = False
+girl.heading = 0.0
 girl.wear_bra = True
 girl.wear_panty = False
 girl.wear_stockings = True
-girl.heading = 0.0
 girl.play("squat")
+girl_state = {"phase": "squat", "wave_timer": 0.0, "wp_idx": 0}
 
 def upload(verts):
     vbo = glGenBuffers(1)
@@ -576,6 +634,7 @@ while not glfw.window_should_close(window):
         d.update(dt, px, pz)
     guns.update(dt)
     armed = not (plane.occupied or car.occupied or ship.occupied or swimming)
+    update_girl_behavior(girl, girl_state, dt, px, pz, foot, armed)
     trigger = clicked or (cursor_locked and glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
                           and (plane.occupied or W.GUNS[guns.kind][3]))
     clicked = False
@@ -626,7 +685,7 @@ while not glfw.window_should_close(window):
     glDepthMask(GL_TRUE)
     scene()
 
-    if is_human_visible(girl, cam_eye, view_dir, fov, w / h):
+    if girl_state["phase"] != "squat" or is_human_visible(girl, cam_eye, view_dir, fov, w / h):
         girl.update(dt)
         draw_human(girl, proj, view)
 
