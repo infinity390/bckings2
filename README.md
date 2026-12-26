@@ -174,7 +174,7 @@ BCKings2 is a work in progress and should be considered an experimental game pro
 
 No license file is currently provided. All rights are reserved by the copyright holder unless a license is added. Contact the author before redistributing or reusing the code.
 
-## Game Screenshots
+## Game screenshots
 
 <img width="1280" height="749" alt="scene" src="https://github.com/user-attachments/assets/874001a9-1451-46de-bed0-03ca63761a14" />
 <img width="1280" height="749" alt="scene2" src="https://github.com/user-attachments/assets/87c0fea5-388a-4537-8bd2-859c97a75f31" />
