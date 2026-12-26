@@ -172,6 +172,37 @@ def toilets():
         box(x-.12, x+.12, 0, 3.4, -14, 0, WALL)
     box(-40.3, -24.7, 3.4, 3.6, -14.3, .5, CEIL, False, TRIM)
 
+# girls' bathroom door (press E)
+GIRLS_DOOR = (-29.5, -27.9)   # doorway x range in the z = 0 wall, hinge on the left
+girls_door_open = False
+girls_door_swing = 0.0        # 0 closed, 1 open
+
+def build_girls_door():
+    """Door leaf with its hinge at the origin (drawn rotated)."""
+    V.clear()
+    w = GIRLS_DOOR[1] - GIRLS_DOOR[0]
+    box(0, w, .02, 2.48, -.04, .04, TRIM, False)
+    for z in (-.09, .04):                                              # handles
+        box(w-.22, w-.14, 1.0, 1.15, z, z+.05, DARK, False)
+    return list(V)
+
+def hits_girls_door(x, z, foot, opened):
+    a, b = GIRLS_DOOR
+    x0, x1, z0, z1 = (a-.04, a+.04, a-b, 0) if opened else (a, b, -.04, .04)
+    return foot < 2.05 and math.hypot(x-min(max(x,x0),x1), z-min(max(z,z0),z1)) < RADIUS
+
+def toggle_girls_door(x, z, foot):
+    """Open or close, if the player is near and not where the door will end up."""
+    global girls_door_open
+    near = foot < 1 and math.hypot(x - sum(GIRLS_DOOR)/2, z) < 2.5
+    if near and not hits_girls_door(x, z, foot, not girls_door_open):
+        girls_door_open = not girls_door_open
+
+def update_girls_door(dt):
+    global girls_door_swing
+    step = dt*2.5 if girls_door_open else -dt*2.5
+    girls_door_swing = max(0.0, min(1.0, girls_door_swing + step))
+
 def build_college():
     V.clear(); WALLS.clear(); FLATS.clear(); RAMPS.clear()
     for f in range(FLOORS):
@@ -293,6 +324,8 @@ def floor_height(x, z, foot):
     return max([best] + [h for h in hs if h <= foot + .45])
 
 def blocked(x, z, foot):
+    if hits_girls_door(x, z, foot, girls_door_open):
+        return True
     import forest
     if x > 68 and foot < 1 and forest.blocked(x, z, RADIUS):
         return True

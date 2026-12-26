@@ -1,3 +1,4 @@
+import math
 import json
 import numpy as np
 from OpenGL.GL import *
@@ -11,7 +12,70 @@ HAIR = [(.05,.03,.02),(.25,.13,.06),(.55,.30,.12),(.85,.70,.40),(.55,.55,.55)]
 
 VULVA_PINK = (0.95, 0.48, 0.60)
 VULVA_INNER = (0.76, 0.28, 0.40)
-
+def girl_init(girl):
+    girl.outfit = "lingerie"
+    girl.heading = 0.0
+    girl.wear_bra = True
+    girl.wear_panty = False
+    girl.wear_stockings = True
+    return girl
+EXIT_PATH = [
+    (-28.75, -10.2),
+    (-29.8, -6.0),
+]
+def update_girl_behavior(h, state, dt, player_x, player_z, player_foot, armed):
+    near = armed and abs(player_foot - h.position[1]) < 2.0 and (
+        math.hypot(player_x - h.position[0], player_z - h.position[2]) < 4.2
+    )
+    if state["phase"] == "squat":
+        if near:
+            state["phase"] = "wave"
+            state["wave_timer"] = 0.0
+            h.play("wave")
+    elif state["phase"] == "wave":
+        state["wave_timer"] += dt
+        if state["wave_timer"] >= 1.8:
+            if state.get("exited"):
+                state["phase"] = "done"
+                state["reWave_armed"] = False
+                h.play("side_leg_raise")
+            else:
+                state["phase"] = "walk_out"
+                state["wp_idx"] = 0
+                h.play("walk")
+    elif state["phase"] == "walk_out":
+        idx = state["wp_idx"]
+        if idx >= len(EXIT_PATH):
+            state["phase"] = "done"
+            state["exited"] = True
+            state["reWave_armed"] = False
+            h.play("idle")
+        else:
+            tx, tz = EXIT_PATH[idx]
+            dx, dz = tx - h.position[0], tz - h.position[2]
+            dist = math.hypot(dx, dz)
+            speed = 2.1
+            if dist <= speed * dt + 0.05:
+                h.position[0], h.position[2] = tx, tz
+                state["wp_idx"] += 1
+                if state["wp_idx"] >= len(EXIT_PATH):
+                    state["phase"] = "done"
+                    state["exited"] = True
+                    state["reWave_armed"] = False
+                    h.play("idle")
+            else:
+                h.position[0] += (dx / dist) * speed * dt
+                h.position[2] += (dz / dist) * speed * dt
+                h.heading = math.degrees(math.atan2(dx, dz))
+    elif state["phase"] == "done":
+        if not near:
+            state["reWave_armed"] = True
+            h.play("idle")
+        elif state.get("reWave_armed", True):
+            state["phase"] = "wave"
+            state["wave_timer"] = 0.0
+            state["reWave_armed"] = False
+            h.play("wave")
 def _tint(col, k):
     return tuple(float(np.clip(c * k, 0.0, 1.0)) for c in col)
 

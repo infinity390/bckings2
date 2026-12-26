@@ -11,6 +11,7 @@ import forest
 from car import Car, build_car, build_wheel, WHEELS
 from oak import build_oak_tree, OakMeshBuilder
 from aircraft import Aircraft, build_airframe, build_propeller, build_airfield, basis
+from human import update_girl_behavior, Human, girl_init
 
 VS = """#version 120
 attribute vec3 position, normal, color;
@@ -111,21 +112,6 @@ def plane_matrix(plane):
     left, up, fwd = basis(plane.yaw, plane.pitch, plane.roll)
     return [*left,0, *up,0, *fwd,0, *plane.pos,1]
 
-def _load_human_class():
-    pkg_name = "_human_pkg"
-    if pkg_name not in sys.modules:
-        pkg = types.ModuleType(pkg_name)
-        pkg.__path__ = ["."]
-        sys.modules[pkg_name] = pkg
-    for mod in ("skeleton", "animations", "body", "human"):
-        full = f"{pkg_name}.{mod}"
-        if full not in sys.modules:
-            spec = __import__("importlib.util").util.spec_from_file_location(full, f"{mod}.py")
-            module = __import__("importlib.util").util.module_from_spec(spec)
-            sys.modules[full] = module
-            spec.loader.exec_module(module)
-    return sys.modules[f"{pkg_name}.human"].Human
-
 def is_human_visible(h, eye, fwd, fov_rad, aspect, max_dist=70.0, radius=2.2):
     gx, gy, gz = h.position
     dx, dy, dz = gx - eye[0], (gy + 0.85) - eye[1], gz - eye[2]
@@ -141,64 +127,6 @@ def is_human_visible(h, eye, fwd, fov_rad, aspect, max_dist=70.0, radius=2.2):
     cone_cos = math.cos(max(half_w, half_h) + math.atan2(radius, dist) + 0.2)
     return dot >= cone_cos
 
-EXIT_PATH = [
-    (-28.75, -10.2),
-    (-29.8, -6.0),
-]
-def update_girl_behavior(h, state, dt, player_x, player_z, player_foot, armed):
-    near = armed and abs(player_foot - h.position[1]) < 2.0 and (
-        math.hypot(player_x - h.position[0], player_z - h.position[2]) < 4.2
-    )
-    if state["phase"] == "squat":
-        if near:
-            state["phase"] = "wave"
-            state["wave_timer"] = 0.0
-            h.play("wave")
-    elif state["phase"] == "wave":
-        state["wave_timer"] += dt
-        if state["wave_timer"] >= 1.8:
-            if state.get("exited"):
-                state["phase"] = "done"
-                state["reWave_armed"] = False
-                h.play("side_leg_raise")
-            else:
-                state["phase"] = "walk_out"
-                state["wp_idx"] = 0
-                h.play("walk")
-    elif state["phase"] == "walk_out":
-        idx = state["wp_idx"]
-        if idx >= len(EXIT_PATH):
-            state["phase"] = "done"
-            state["exited"] = True
-            state["reWave_armed"] = False
-            h.play("idle")
-        else:
-            tx, tz = EXIT_PATH[idx]
-            dx, dz = tx - h.position[0], tz - h.position[2]
-            dist = math.hypot(dx, dz)
-            speed = 2.1
-            if dist <= speed * dt + 0.05:
-                h.position[0], h.position[2] = tx, tz
-                state["wp_idx"] += 1
-                if state["wp_idx"] >= len(EXIT_PATH):
-                    state["phase"] = "done"
-                    state["exited"] = True
-                    state["reWave_armed"] = False
-                    h.play("idle")
-            else:
-                h.position[0] += (dx / dist) * speed * dt
-                h.position[2] += (dz / dist) * speed * dt
-                h.heading = math.degrees(math.atan2(dx, dz))
-    elif state["phase"] == "done":
-        if not near:
-            state["reWave_armed"] = True
-            h.play("idle")
-        elif state.get("reWave_armed", True):
-            state["phase"] = "wave"
-            state["wave_timer"] = 0.0
-            state["reWave_armed"] = False
-            h.play("wave")
-
 if not glfw.init():
     raise RuntimeError("GLFW initialization failed")
 glfw.window_hint(glfw.SAMPLES, 4)
@@ -211,13 +139,8 @@ glfw.swap_interval(1)
 program = compileProgram(compileShader(VS, GL_VERTEX_SHADER), compileShader(FS, GL_FRAGMENT_SHADER), validate=False)
 glUseProgram(program)
 
-Human = _load_human_class()
 girl = Human(position=(-28.75, 0.0, -11.8))
-girl.outfit = "lingerie"
-girl.heading = 0.0
-girl.wear_bra = True
-girl.wear_panty = False
-girl.wear_stockings = True
+girl = girl_init(girl)
 girl.play("squat")
 girl_state = {"phase": "squat", "wave_timer": 0.0, "wp_idx": 0}
 
@@ -231,6 +154,7 @@ college = upload(campus.build_college())
 ground = upload(campus.build_ground())
 oak = upload(build_oak_tree(1.65))
 gates = [upload(campus.build_gate_leaf(-4, 0)), upload(campus.build_gate_leaf(0, 4))]
+girls_door = upload(campus.build_girls_door())
 plane_body = upload(build_airframe())
 cockpit_body = upload(build_airframe(canopy=False))
 airfield = upload(build_airfield())
@@ -407,6 +331,8 @@ def scene(with_plane=True):
     slide = campus.gate_open * 3.9
     draw(gates[0], (-slide, 0, 0))
     draw(gates[1], (slide, 0, 0))
+    if with_plane:    # left out of the one-time shadow pass because it moves
+        draw(girls_door, model=placed(campus.GIRLS_DOOR[0], 0, 0, campus.girls_door_swing*math.pi/2))
     if with_plane:
         draw(ship_mesh, model=ship.matrix())
         if ship.docked:
@@ -485,6 +411,8 @@ def on_key(win, key, sc, action, mods):
             chase_cam = True
             last_mouse = None
             look_offset_yaw = 0.0
+    elif key == glfw.KEY_E and not (plane.occupied or car.occupied or ship.occupied):
+        campus.toggle_girls_door(px, pz, foot)
     elif key == glfw.KEY_ESCAPE:
         if glfw.get_input_mode(win, glfw.CURSOR) == glfw.CURSOR_DISABLED:
             glfw.set_input_mode(win, glfw.CURSOR, glfw.CURSOR_NORMAL)
@@ -667,6 +595,8 @@ while not glfw.window_should_close(window):
 
     near = abs(px) < 7 and abs(pz - 40) < (18 if car.occupied else 7) and foot < 1
     campus.gate_open = max(0, min(1, campus.gate_open + (dt if near else -dt) * 0.8))
+
+    campus.update_girls_door(dt)
 
     w, h = glfw.get_framebuffer_size(window)
     w, h = max(w, 1), max(h, 1)
