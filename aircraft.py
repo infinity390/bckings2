@@ -184,7 +184,8 @@ def build_airfield():
 
 # boxes the plane can crash into: (x0, x1, height, z0, z1)
 SOLIDS = [(-24.3, 32.3, 11.6, -14.3, .4), (-40.3, -24.7, 3.6, -14.3, .5),
-          (32.8, 45.3, 3.6, -14.3, .5), (-5.2, 5.2, 6.1, 39.4, 40.6), (-42, 46, 2.3, 39.8, 40.2)]
+          (32.8, 45.3, 3.6, -14.3, .5), (-5.2, 5.2, 6.1, 39.4, 40.6), (-42, 46, 2.3, 39.8, 40.2),
+          (536, 568, 125, 61, 93)]
 
 
 class Aircraft:
@@ -200,6 +201,7 @@ class Aircraft:
         self.pos = list(self.START)
         self.yaw = self.pitch = self.roll = self.speed = self.throttle = 0.0
         self.prop_angle = self.stick_x = self.stick_y = self.rudder = 0.0
+        self.ground_y, self.since_hit, self.safe = 1.28, 9.0, tuple(self.START)
 
     @property
     def on_ground(self):
@@ -213,8 +215,12 @@ class Aircraft:
         return self.local_to_world((0.0, 1.38, .55))
 
     def exit_pos(self):
-        p = self.local_to_world((3.2, 0.0, .3))
-        return (max(-65.0, min(65.0, p[0])), max(-55.0, min(55.0, p[2])))
+        import arena_building as campus
+        for side in (3.2, -3.2):
+            p = self.local_to_world((side, 0.0, .3))
+            if not campus.blocked(p[0], p[2], self.pos[1] - 1.28):
+                break
+        return p[0], p[2]
 
     def update(self, dt, throttle_delta=0, brake=False, pitch_in=0, roll_in=0, yaw_in=0):
         ease = min(1.0, dt * 6.0)                       # soften key presses
@@ -226,6 +232,10 @@ class Aircraft:
         else:
             self.throttle = 0.0
         ground = self.on_ground
+        self.safe = tuple(self.pos)
+        self.since_hit += dt
+        if self.since_hit > 3:
+            self.message = ""
         accel = self.throttle * 14.0 - .0042 * self.speed ** 2 - 9.0 * math.sin(self.pitch)
         if ground:
             accel -= 14.0 if (brake or not self.occupied) else .8
@@ -247,34 +257,51 @@ class Aircraft:
         fwd = basis(self.yaw, self.pitch, 0)[2]
         sink = max(0.0, 18.0 - self.speed) * .7         # too slow: settle gently
         climb = fwd[1] * self.speed - sink
+        if ground:
+            climb = max(0.0, climb)                     # wheels hold a parked plane up
         self.pos[0] += fwd[0] * self.speed * dt
         self.pos[1] = min(200.0, self.pos[1] + climb * dt)
         self.pos[2] += fwd[2] * self.speed * dt
-        if max(abs(self.pos[0]), abs(self.pos[2])) > 400:   # edge of the map: turn home
+        if not (-900 < self.pos[0] < 400 and abs(self.pos[2]) < 400):   # edge of the map: turn home
             home = math.atan2(-self.pos[2], -self.pos[0])
             self.yaw += math.atan2(math.sin(home - self.yaw), math.cos(home - self.yaw)) * min(1.0, dt)
 
         x, y, z = self.pos
-        import hills
-        if x < -228 and y <= self.ground_y and not ground:
-            return self.crash("Splash! Back to the runway.")
+        import hills, ice
+        snow = ice.height(x, z)
+        self.ground_y = 1.28 + (snow or 0.0)
+        if ground and snow is not None and self.stick_y <= 0 and abs(y-self.ground_y) < 1:
+            self.pos[1] = y = self.ground_y                # follow the slope while rolling
+        if x < -228 and snow is None and y <= self.ground_y and not ground:
+            self.crash("Skimmed the water. Stabilised.")
+            self.pos[1], self.pitch = 5.0, .15
+            return
         import sea
         lx, lz = sea.SHIP.local(x, z)
         if -282 < lx < -241 and 84 < lz < 98 and y < 14:
-            return self.crash("You hit the ship. Back to the runway.")
+            return self.crash("Bumped the ship. Stabilised.")
         import forest
         if y < 9 and x > 70 and forest.blocked(x, z, 1.5):
-            return self.crash("You clipped a tree. Back to the runway.")
+            return self.crash("Clipped a tree. Stabilised.")
         roof = 46.6 if 216 < z < 230 and 4 < x - hills.road_x(222) < 18 else 0
-        if y - 1 < roof or 1 < hills.height(x, z) > y - 1.2 or any(a - 1 < x < b + 1 and c - 1 < z < d + 1 and y - 1 < h for a, b, h, c, d in SOLIDS):
-            self.crash("You hit something. Back to the runway.")
+        if (roof and y - 1 < roof) or 1 < hills.height(x, z) > y - 1.2 or any(a - 1 < x < b + 1 and c - 1 < z < d + 1 and y - 1 < h for a, b, h, c, d in SOLIDS):
+            self.crash("Bumped something. Stabilised.")
         elif y <= self.ground_y:
             if not ground and (climb < -9.0 or abs(self.roll) > .6):
-                self.crash("Hard landing. Back to the runway.")
+                self.pos[1], self.pitch, self.roll = self.ground_y, 0.0, 0.0
+                self.speed *= .6
+                self.since_hit, self.message = 0.0, "Hard landing. Stabilised."
             else:
                 self.pos[1] = self.ground_y
                 self.pitch = max(0.0, self.pitch)
 
     def crash(self, why):
-        self.reset()
-        self.message = why
+        """Step back, level the wings and turn away."""
+        grounded = self.safe[1] <= self.ground_y + .5
+        self.pos = list(self.safe)
+        if self.since_hit < .6 and not grounded:                          # still caught: climb clear
+            self.pos[1] += 4.0
+        self.yaw += PI
+        self.pitch = self.roll = self.stick_x = self.stick_y = 0.0
+        self.speed = 0.0 if grounded else 22.0
+        self.since_hit, self.message = 0.0, why

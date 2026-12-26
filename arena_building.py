@@ -321,10 +321,33 @@ def floor_height(x, z, foot):
     import sea
     if sea.floor(x, z) is not None:
         hs.append(sea.floor(x, z))
+    import tower, ice
+    hs += tower.surfaces(x, z)
+    if ice.height(x, z) is not None:
+        hs.append(ice.height(x, z))
     return max([best] + [h for h in hs if h <= foot + .45])
+
+_grid, _count = {}, 0
+
+def walls_near(x, z):
+    global _count
+    if _count != len(WALLS):
+        _grid.clear()
+        for w in WALLS:
+            for i in range(int((w[0]-RADIUS)//4), int((w[1]+RADIUS)//4)+1):
+                for j in range(int((w[4]-RADIUS)//4), int((w[5]+RADIUS)//4)+1):
+                    _grid.setdefault((i, j), []).append(w)
+        _count = len(WALLS)
+    return _grid.get((int(x//4), int(z//4)), ())
 
 def blocked(x, z, foot):
     if hits_girls_door(x, z, foot, girls_door_open):
+        return True
+    import ice
+    if ice.blocked(x, z, foot, RADIUS):
+        return True
+    import tower
+    if tower.blocked(x, z, foot, RADIUS):
         return True
     import forest
     if x > 68 and foot < 1 and forest.blocked(x, z, RADIUS):
@@ -338,7 +361,7 @@ def blocked(x, z, foot):
         return True
     if gate_open < .9 and abs(x) < 4 and abs(z-40.2) < .2+RADIUS:
         return True
-    for x0, x1, y0, y1, z0, z1 in WALLS:
+    for x0, x1, y0, y1, z0, z1 in walls_near(x, z):
         if y1 > foot+.45 and y0 < foot+1.7:
             dx, dz = x - min(max(x,x0),x1), z - min(max(z,z0),z1)
             if dx*dx + dz*dz < RADIUS*RADIUS:

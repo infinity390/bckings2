@@ -1,19 +1,23 @@
 """Carryable blasters with improved models. Shoot anywhere on foot or from the plane."""
 import math
 from aircraft import AircraftMesh
+from mjolnir import Hammer, build_hammer
 
-GUNS = {1: ("PISTOL", 12, .22, False), 2: ("RIFLE", 30, .08, True)}  # name, ammo, delay, auto
+GUNS = {1: ("PISTOL", 12, .22, False), 2: ("RIFLE", 30, .08, True),
+        3: ("MJOLNIR", 1, .3, False)}  # name, ammo, delay, auto
 WOOD, DARK, RED, WHITE, GOLD, STEEL, BLACK = (
     (.55, .37, .2), (.08, .09, .11), (.85, .08, .08),
     (.96, .96, .96), (.95, .7, .15), (.45, .48, .52), (.05, .05, .06),
 )
 
 
-MUZZLE = {1: .25, 2: .72}                  # distance from grip to muzzle
+MUZZLE = {1: .25, 2: .72, 3: 0}                  # distance from grip to muzzle
 METAL, POLY, SKIN, SLEEVE = (.2,.21,.23), (.09,.09,.1), (.72,.5,.37), (.12,.18,.3)
 
 def build_gun(kind):
     """Side-profile parts. Origin is the top of the grip; z forward, y up."""
+    if kind == 3:
+        return build_hammer(held=True)
     m = AircraftMesh()
     def part(half, col, *pts, x=0.0):                 # extrude a convex (z, y) outline
         for side in (x-half, x+half):
@@ -76,6 +80,7 @@ class Weapons:
     def __init__(self):
         self.kind, self.cool, self.flash, self.score = 1, 0.0, 0.0, 0
         self.ammo = {k: g[1] for k, g in GUNS.items()}
+        self.hammer = Hammer()
         self.tracer, self.kick, self.reloading, self.aim = None, 0.0, 0.0, 0.0
 
     def update(self, dt):
@@ -85,12 +90,16 @@ class Weapons:
         self.kick *= max(0.0, 1 - dt*14)
 
     def reload(self):
+        if self.kind == 3:
+            return self.hammer.recall()
         self.ammo[self.kind] = GUNS[self.kind][1]
         self.cool = self.reloading = 1.0
 
     def shoot(self, eye, fwd, flying=False):
         if self.cool > 0:
             return
+        if self.kind == 3 and not flying:
+            return self.hammer.throw(eye, fwd)
         if not flying:
             if self.ammo[self.kind] <= 0:
                 return self.reload()

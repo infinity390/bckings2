@@ -8,6 +8,9 @@ import weapons as W
 import hills
 import sea
 import forest
+import tower
+import mjolnir
+import ice
 from car import Car, build_car, build_wheel, WHEELS
 from oak import build_oak_tree, OakMeshBuilder
 from aircraft import Aircraft, build_airframe, build_propeller, build_airfield, basis
@@ -168,6 +171,9 @@ leaf_mesh = upload(forest.build_broadleaf())
 tree_chunks = [(cx, cz, members, upload(low)) for cx, cz, members, low in
                forest.chunks([(x, hills.height(x, z)-.3, z, s*.8) for x, z, s in hills.PINES])]
 deer_meshes = [upload(v) for v in forest.build_deer()]
+tower_shell, tower_floors = tower.build()
+tower_shell, tower_floors = upload(tower_shell), [upload(v) for v in tower_floors]
+ice_mesh, penguin_mesh, snow_mesh = upload(ice.build()), upload(ice.build_penguin()), upload(ice.build_snow())
 view_dir, view_pos = (0.0, 0.0, 1.0), (0.0, 0.0, 0.0)
 
 def placed(x, y, z, yaw=0.0, s=1.0):
@@ -197,6 +203,8 @@ def draw_forest():
             continue
         run = min(1.0, d.speed/5)
         root = placed(d.x, 1.12 + abs(math.sin(d.phase))*.14*run, d.z, math.pi/2-d.heading)
+        if d.down > 0:                  # lying on its side
+            root = mul(placed(d.x, .35, d.z, math.pi/2-d.heading), rot_z(1.45))
         draw(body, model=root)
         nod = math.sin(glfw.get_time()*5 + d.x)*.07 if d.state == "graze" else 0.0
         draw(stag if d.stag else doe, model=mul(root, joint(0, .14, .52, d.neck*1.55 + nod)))
@@ -246,6 +254,7 @@ for k in range(8):
 far_oak = upload(far.vertices)
 gun_meshes = {k: upload(W.build_gun(k)) for k in W.GUNS}
 beam = upload(W.build_dot())
+hammer_mesh = upload(mjolnir.build_hammer())
 guns = W.Weapons()
 
 def frame_matrix(pos, right, up, fwd, sx=1, sy=1, sz=1):
@@ -322,6 +331,20 @@ def scene(with_plane=True):
     draw(sea_mesh)
     draw(forest_mesh)
     draw_forest()
+    draw(ice_mesh)
+    t = glfw.get_time()
+    if view_pos[0] < -300:
+        for i, (x, z, face) in enumerate(ice.PENGUINS):     # waddling about
+            x += math.sin(t*.25+i)*2.5
+            draw(penguin_mesh, model=mul(placed(x, ice.height(x, z) or .4, z, math.pi/2 if math.cos(t*.25+i) > 0 else -math.pi/2), rot_z(math.sin(t*7+i)*.12)))
+    if view_pos[0] < -470:
+        for k in (0, 1):
+            draw(snow_mesh, (view_pos[0], view_pos[1] - 10 + 20*k - (t*2.5 % 20), view_pos[2]))
+    draw(tower_shell)
+    if tower.near(view_pos[0], view_pos[2], 30):
+        at = tower.level(view_pos[1] - 1.65)
+        for mesh in tower_floors[max(0, at-1):at+2]:
+            draw(mesh)
     glUniform1f(time_loc, glfw.get_time())
     glUniform1f(gloss_loc, 2.0)
     draw(water_mesh)
@@ -364,13 +387,20 @@ def on_key(win, key, sc, action, mods):
         car.reset()
     elif key == glfw.KEY_R:
         plane.reset() if plane.occupied else guns.reload()
-    elif key in (glfw.KEY_1, glfw.KEY_2):
-        guns.kind = 1 if key == glfw.KEY_1 else 2
+    elif key in (glfw.KEY_1, glfw.KEY_2, glfw.KEY_3):
+        guns.kind = key - glfw.KEY_0
     elif key == glfw.KEY_J and not ship.occupied and ship.aboard(px, pz, foot):
         lx = max(-266, min(-244, ship.local(px, pz)[0]))
         px, pz = ship.world(lx, 99.5)
         foot = 0.0
-    elif key == glfw.KEY_G and swimming and math.hypot(px-ship.world(-255, 91)[0], pz-ship.world(-255, 91)[1]) < 18:
+        bx, bz = ship.world(-283, 91)
+        if bx < ice.edge(bz) + 14:                       # bow is at the ice: step ashore
+            px, pz = ice.edge(bz) - 4, bz
+            foot, swimming = ice.height(px, pz), False
+            eye_y = foot + 1.65
+    elif key == glfw.KEY_G and (swimming and math.hypot(px-ship.world(-255, 91)[0], pz-ship.world(-255, 91)[1]) < 18
+                                or ice.height(px, pz) is not None and not plane.occupied and math.hypot(px-ship.x, pz-ship.z) < 45
+                                and math.hypot(px-plane.pos[0], pz-plane.pos[2]) >= 10):
         px, pz = ship.world(-253, 88.5)
         foot, eye_y, depth, swimming = sea.DECK, sea.DECK+1.65, 0.0, False
     elif key == glfw.KEY_G:
@@ -397,20 +427,26 @@ def on_key(win, key, sc, action, mods):
             car.occupied, chase_cam = True, True
         elif plane.occupied:
             if not plane.on_ground or plane.speed > 3:
-                plane.message = "Land and stop before getting out."
+                plane.message, plane.since_hit = "Land and stop before getting out.", 0.0
                 return
             plane.occupied = False
             chase_cam = False
             look_offset_yaw = 0.0
             px, pz = plane.exit_pos()
-            foot = campus.floor_height(px, pz, 0.0)
+            foot = campus.floor_height(px, pz, plane.pos[1] - .78)
             yaw, pitch = math.degrees(plane.yaw), 0.0
-        elif math.hypot(px - plane.pos[0], pz - plane.pos[2]) < 10.0:
+        elif math.hypot(px - plane.pos[0], pz - plane.pos[2]) < 10.0 and abs(foot - (plane.pos[1] - 1.28)) < 3:
             plane.occupied = True
             plane.message = ""
             chase_cam = True
             last_mouse = None
             look_offset_yaw = 0.0
+    elif key in (glfw.KEY_E, glfw.KEY_Q) and tower.in_lift(px, pz) and not (plane.occupied or car.occupied or ship.occupied):
+        step = 1 if key == glfw.KEY_E else -1
+        if mods & glfw.MOD_SHIFT:
+            step *= tower.FLOORS
+        foot = max(0, min(tower.FLOORS, tower.level(foot) + step))*tower.FH
+        eye_y = foot + 1.65
     elif key == glfw.KEY_E and not (plane.occupied or car.occupied or ship.occupied):
         campus.toggle_girls_door(px, pz, foot)
     elif key == glfw.KEY_ESCAPE:
@@ -546,7 +582,7 @@ while not glfw.window_should_close(window):
         a = math.radians(yaw)
         px, pz, foot = campus.move(px, pz, foot, (math.cos(a)*fwd - math.sin(a)*side)*step,
                                    (math.sin(a)*fwd + math.cos(a)*side)*step)
-        px, pz = (max(-690, min(560, px)), pz if px < -227 else max(-380, min(370 if px > 232 else 233, pz)))
+        px, pz = (max(-930, min(598, px)), pz if px < -227 else max(-380, min(370 if px > 232 else 233, pz)))
         eye_y += (foot + 1.65 - eye_y) * min(1, dt * 14)
         if swimming:
             dive = float(held(glfw.KEY_Q) or held(glfw.KEY_LEFT_CONTROL)) - float(held(glfw.KEY_SPACE))
@@ -562,6 +598,10 @@ while not glfw.window_should_close(window):
         d.update(dt, px, pz)
     guns.update(dt)
     armed = not (plane.occupied or car.occupied or ship.occupied or swimming)
+    if armed:
+        guns.hammer.update(dt, cam_eye, forest.DEER)
+    else:
+        guns.hammer.reset()
     update_girl_behavior(girl, girl_state, dt, px, pz, foot, armed)
     trigger = clicked or (cursor_locked and glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
                           and (plane.occupied or W.GUNS[guns.kind][3]))
@@ -576,7 +616,7 @@ while not glfw.window_should_close(window):
     if title_timer >= 0.15:
         title_timer = 0.0
         if ship.occupied:
-            glfw.set_window_title(window, f"{BASE_TITLE} | SHIP {abs(ship.speed)*1.94:4.1f} knots | W/S throttle, A/D rudder, V view, mouse look, G leave helm (docks if near the pier)")
+            glfw.set_window_title(window, f"{BASE_TITLE} | SHIP {abs(ship.speed)*1.94:4.1f} knots | W/S throttle, A/D rudder, V view, mouse look, G leave helm (at the ice: G then J to go ashore)")
         elif car.occupied:
             glfw.set_window_title(window, f"{BASE_TITLE} | CAR {abs(car.speed)*3.6:3.0f} km/h | W/S gas, brake/reverse, A/D steer, Space handbrake, V view, R reset, G exit")
         elif swimming:
@@ -590,7 +630,12 @@ while not glfw.window_should_close(window):
         else:
             near_plane = math.hypot(px - plane.pos[0], pz - plane.pos[2]) < 10.0
             hint = " | G to sail, J to jump in" if ship.aboard(px, pz, foot) else " | Press G to drive" if math.hypot(px-car.x, pz-car.z) < 4.5 else " | Press G to board aircraft" if near_plane else ""
-            gun_info = f" | {W.GUNS[guns.kind][0]} {guns.ammo[guns.kind]} | 1/2 gun, R reload, click fire, right-click aim"
+            gun_info = f" | {W.GUNS[guns.kind][0]} {guns.ammo[guns.kind] if guns.kind != 3 else ('ready' if guns.hammer.state == 'held' else 'flying')} | 1/2/3 weapon, R reload/recall, click fire, right-click aim"
+            if ice.height(px, pz) is not None:
+                hint = " | ANTARCTICA" + (" | G to reboard ship" if math.hypot(px-ship.x, pz-ship.z) < 45 else "")
+            if tower.near(px, pz):
+                n = tower.level(foot)
+                hint = f" | TOWER {n}/{tower.FLOORS}: {tower.theme(n)}" + (" | LIFT: E up, Q down, +Shift top/ground" if tower.in_lift(px, pz) else "")
             glfw.set_window_title(window, f"{BASE_TITLE} | WASD walk, Shift run, P save, Esc{hint}{gun_info} {plane.message}")
 
     near = abs(px) < 7 and abs(pz - 40) < (18 if car.occupied else 7) and foot < 1
@@ -629,6 +674,18 @@ while not glfw.window_should_close(window):
         b = [start[i] + d[i]*reach - a[i] for i in range(3)]
         n = math.sqrt(sum(v*v for v in b)) or 1
         draw(beam, model=frame_matrix(a, r, side[1], [v/n for v in b], .025, .025, n))
+    hm = guns.hammer
+    if hm.state != "held":                              # spinning end over end
+        left, up, fwd = basis(math.radians(yaw), 0, 0)
+        c, s = math.cos(hm.spin), math.sin(hm.spin)
+        u = [up[i]*c + fwd[i]*s for i in range(3)]
+        v = [fwd[i]*c - up[i]*s for i in range(3)]
+        draw(hammer_mesh, model=frame_matrix(hm.pos, tuple(-a for a in left), u, v, 1.8, 1.8, 1.8))
+    if hm.strike_time > 0:                              # lightning where it lands
+        x, y, z = hm.strike
+        for k in range(8):
+            jx, jz = math.sin(k*9.7 + now*40)*.25, math.cos(k*7.3 + now*40)*.25
+            draw(beam, model=frame_matrix((x+jx, y+k*.8, z+jz), (1,0,0), (0,0,1), (0,1,0), .07, .07, .9))
     if armed or (plane.occupied and not plane.on_ground):
         glClear(GL_DEPTH_BUFFER_BIT)
         if armed:
@@ -641,7 +698,9 @@ while not glfw.window_should_close(window):
             oz = .46 - .05*guns.kick
             grip = [cam_eye[i] + right[i]*ox + up[i]*(oy + .012*guns.kick) + fwd[i]*oz for i in range(3)]
             glUniform1f(gloss_loc, .35)
-            draw(gun_meshes[guns.kind], model=frame_matrix(grip, right, up, fwd))
+            if guns.kind != 3 or hm.state == "held":
+                size = .65 if guns.kind == 3 else 1.0           # the hammer is big up close
+                draw(gun_meshes[guns.kind], model=frame_matrix(grip, right, up, fwd, size, size, size))
             if guns.flash > 0:
                 tip = [grip[i] + up[i]*.042 + fwd[i]*W.MUZZLE[guns.kind] for i in range(3)]
                 draw(flash_mesh, model=frame_matrix(tip, right, up, fwd))

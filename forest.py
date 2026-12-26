@@ -4,11 +4,11 @@ from aircraft import AircraftMesh, _unit
 
 CELL, TRUNKS, CHUNK = 4.0, {}, 28.0
 XMAX, ZMIN, ZMAX = 600, -420, 400
-ROAD_END = 540
+ROAD_END = 536
 
 def _clear(x, z):
     """Keep the road, runway, trail, clearings and hills free of trees."""
-    return (71 < z < 83 or (x < 235 and 40 < z < 64) or (x < 228 and z > 92)
+    return ((x > 515 and 45 < z < 110) or 71 < z < 83 or (x < 235 and 40 < z < 64) or (x < 228 and z > 92)
             or math.hypot(x-170, z-20) < 17 or math.hypot(x-230, z+55) < 20
             or (167 < x < 173 and 20 < z < 74))
 
@@ -155,8 +155,15 @@ class Deer:
         self.x, self.z, self.stag = x, z, seed % 3 == 0
         self.heading = self.r.uniform(0, math.tau)
         self.state, self.timer, self.speed, self.phase, self.neck = "graze", 2.0, 0.0, 0.0, 1.0
+        self.down = 0.0
 
     def update(self, dt, px, pz):
+        if self.down > 0:                                # knocked over by Mjolnir
+            self.down -= dt
+            self.speed = 0.0
+            if self.down <= 0:
+                self.state, self.timer = "flee", 3.0
+            return
         away = math.hypot(self.x-px, self.z-pz)
         self.timer -= dt
         if away < 11:                                    # startled
@@ -176,7 +183,7 @@ class Deer:
                 h = self.heading + turn
                 x, z = self.x+math.cos(h)*self.speed*dt, self.z+math.sin(h)*self.speed*dt
                 ahead = (x+math.cos(h)*1.2, z+math.sin(h)*1.2)
-                if 80 < x < XMAX-20 and ZMIN+20 < z < ZMAX-20 and not (x < 232 and (z > 88 or 40 < z < 64)) and not blocked(*ahead, .5):
+                if 80 < x < XMAX-20 and ZMIN+20 < z < ZMAX-20 and not (x < 232 and (z > 88 or 40 < z < 64)) and not (x > 530 and 55 < z < 100) and not blocked(*ahead, .5):
                     self.heading, self.x, self.z = h, x, z
                     break
         self.phase += dt*(self.speed*3.2 if self.speed > .05 else 0)

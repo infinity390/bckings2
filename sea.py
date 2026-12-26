@@ -113,7 +113,8 @@ class Ship:
         for a, b in zip(PLAN, PLAN[1:]+PLAN[:1]):
             for t in (0, .25, .5, .75):
                 x, z = self.world(a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t, heading, pos)
-                if not (-660 < x < -232 and -560 < z < 660) or (x > -269 and 73 < z < 81):
+                import ice
+                if not (ice.edge(z)+2 < x < -232 and -560 < z < 660) or ice.blocked(x, z, 0, 0) or (x > -269 and 73 < z < 81):
                     self.speed = 0.0            # ran into shore, pier or the edge
                     return
         self.heading, (self.x, self.z) = heading, pos
