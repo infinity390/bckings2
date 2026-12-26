@@ -5,7 +5,7 @@ from hills import _noise, _s
 
 DS, DZ, ND, Z0, NZ = 8.0, 10.0, 51, -600.0, 131       # d = distance inland from the ice edge
 SNOW, ICE, BLUE, DEEP = (.86,.9,.95), (.62,.8,.9), (.3,.6,.82), (.08,.28,.48)
-_E = [-545 + 12*math.sin((Z0+j*DZ)/37) + 6*math.sin((Z0+j*DZ)/13) for j in range(NZ)]
+_E = [-1500 + 12*math.sin((Z0+j*DZ)/37) + 6*math.sin((Z0+j*DZ)/13) for j in range(NZ)]
 
 def edge(z):
     f = max(0.0, min(NZ-1.001, (z-Z0)/DZ))
@@ -42,13 +42,13 @@ def height(x, z):
 
 _r = random.Random(6)
 BERGS = []
-while len(BERGS) < 26:
-    x, z = _r.uniform(-525, -340), _r.uniform(-220, 380)
+while len(BERGS) < 80:
+    x, z = _r.uniform(-1470, -340), _r.uniform(-220, 380)
     if abs(z-91) > 32:
         BERGS.append((x, z, _r.uniform(3, 9)))
 
 # research station: a hut you can walk into (door faces the glacier)
-SX, SZ = -545 - 240, 91.0
+SZ = 91.0
 SX = edge(SZ) - 240
 WALLS = [(SX-5, SX+5, SZ-4, SZ-3.7), (SX-5, SX+5, SZ+3.7, SZ+4), (SX-5, SX-4.7, SZ-4, SZ+4),
          (SX+4.7, SX+5, SZ-4, SZ-1.2), (SX+4.7, SX+5, SZ+1.2, SZ+4)]

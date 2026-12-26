@@ -262,12 +262,12 @@ class Aircraft:
         self.pos[0] += fwd[0] * self.speed * dt
         self.pos[1] = min(200.0, self.pos[1] + climb * dt)
         self.pos[2] += fwd[2] * self.speed * dt
-        if not (-900 < self.pos[0] < 400 and abs(self.pos[2]) < 400):   # edge of the map: turn home
+        if not (-1900 < self.pos[0] < 900 and abs(self.pos[2]) < 400):   # edge of the map: turn home
             home = math.atan2(-self.pos[2], -self.pos[0])
             self.yaw += math.atan2(math.sin(home - self.yaw), math.cos(home - self.yaw)) * min(1.0, dt)
 
         x, y, z = self.pos
-        import hills, ice
+        import hills, ice, airport
         snow = ice.height(x, z)
         self.ground_y = 1.28 + (snow or 0.0)
         if ground and snow is not None and self.stick_y <= 0 and abs(y-self.ground_y) < 1:
@@ -284,7 +284,7 @@ class Aircraft:
         if y < 9 and x > 70 and forest.blocked(x, z, 1.5):
             return self.crash("Clipped a tree. Stabilised.")
         roof = 46.6 if 216 < z < 230 and 4 < x - hills.road_x(222) < 18 else 0
-        if (roof and y - 1 < roof) or 1 < hills.height(x, z) > y - 1.2 or any(a - 1 < x < b + 1 and c - 1 < z < d + 1 and y - 1 < h for a, b, h, c, d in SOLIDS):
+        if (roof and y - 1 < roof) or 1 < hills.height(x, z) > y - 1.2 or any(a - 1 < x < b + 1 and c - 1 < z < d + 1 and y - 1 < h for a, b, h, c, d in SOLIDS + airport.SOLIDS):
             self.crash("Bumped something. Stabilised.")
         elif y <= self.ground_y:
             if not ground and (climb < -9.0 or abs(self.roll) > .6):

@@ -8,7 +8,7 @@ ROAD_END = 536
 
 def _clear(x, z):
     """Keep the road, runway, trail, clearings and hills free of trees."""
-    return ((x > 515 and 45 < z < 110) or 71 < z < 83 or (x < 235 and 40 < z < 64) or (x < 228 and z > 92)
+    return ((240 < x and 115 < z < 325) or (320 < x < 515 and 80 < z < 150) or (x > 515 and 45 < z < 110) or 71 < z < 83 or (x < 235 and 40 < z < 64) or (x < 228 and z > 92)
             or math.hypot(x-170, z-20) < 17 or math.hypot(x-230, z+55) < 20
             or (167 < x < 173 and 20 < z < 74))
 
@@ -183,7 +183,7 @@ class Deer:
                 h = self.heading + turn
                 x, z = self.x+math.cos(h)*self.speed*dt, self.z+math.sin(h)*self.speed*dt
                 ahead = (x+math.cos(h)*1.2, z+math.sin(h)*1.2)
-                if 80 < x < XMAX-20 and ZMIN+20 < z < ZMAX-20 and not (x < 232 and (z > 88 or 40 < z < 64)) and not (x > 530 and 55 < z < 100) and not blocked(*ahead, .5):
+                if 80 < x < XMAX-20 and ZMIN+20 < z < ZMAX-20 and not (x < 232 and (z > 88 or 40 < z < 64)) and not (x > 530 and 55 < z < 100) and not (x > 240 and 115 < z < 325) and not blocked(*ahead, .5):
                     self.heading, self.x, self.z = h, x, z
                     break
         self.phase += dt*(self.speed*3.2 if self.speed > .05 else 0)
@@ -192,7 +192,7 @@ class Deer:
 
 _d = random.Random(21)
 DEER = []
-for home in ((182,31), (222,-38), (120,-20), (140,45-80), (300,40), (330,-120), (260,180), (400,0)):
+for home in ((182,31), (222,-38), (120,-20), (140,45-80), (300,40), (330,-120), (260,370), (400,0)):
     for k in range(3):
         DEER.append(Deer(home[0]+_d.uniform(-9, 9), home[1]+_d.uniform(-9, 9), len(DEER)))
 

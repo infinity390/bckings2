@@ -11,10 +11,12 @@ import forest
 import tower
 import mjolnir
 import ice
+import airport
 from car import Car, build_car, build_wheel, WHEELS
 from oak import build_oak_tree, OakMeshBuilder
 from aircraft import Aircraft, build_airframe, build_propeller, build_airfield, basis
 from human import update_girl_behavior, Human, girl_init
+from human.girl2 import AthleticGirl
 
 VS = """#version 120
 attribute vec3 position, normal, color;
@@ -147,6 +149,10 @@ girl = girl_init(girl)
 girl.play("squat")
 girl_state = {"phase": "squat", "wave_timer": 0.0, "wp_idx": 0}
 
+girl2 = AthleticGirl(position=(390.0, 0.0, 166.0))
+girl2.heading = 180.0
+girl2.play("idle")
+
 def upload(verts):
     vbo = glGenBuffers(1)
     glBindBuffer(GL_ARRAY_BUFFER, vbo)
@@ -174,6 +180,8 @@ deer_meshes = [upload(v) for v in forest.build_deer()]
 tower_shell, tower_floors = tower.build()
 tower_shell, tower_floors = upload(tower_shell), [upload(v) for v in tower_floors]
 ice_mesh, penguin_mesh, snow_mesh = upload(ice.build()), upload(ice.build_penguin()), upload(ice.build_snow())
+airport_mesh, radar_mesh = upload(airport.build()), upload(airport.build_radar())
+seated = None                       # where to stand up to, while in a passenger seat
 view_dir, view_pos = (0.0, 0.0, 1.0), (0.0, 0.0, 0.0)
 
 def placed(x, y, z, yaw=0.0, s=1.0):
@@ -333,13 +341,15 @@ def scene(with_plane=True):
     draw_forest()
     draw(ice_mesh)
     t = glfw.get_time()
-    if view_pos[0] < -300:
+    if view_pos[0] < -1150:
         for i, (x, z, face) in enumerate(ice.PENGUINS):     # waddling about
             x += math.sin(t*.25+i)*2.5
             draw(penguin_mesh, model=mul(placed(x, ice.height(x, z) or .4, z, math.pi/2 if math.cos(t*.25+i) > 0 else -math.pi/2), rot_z(math.sin(t*7+i)*.12)))
-    if view_pos[0] < -470:
+    if view_pos[0] < -1420:
         for k in (0, 1):
             draw(snow_mesh, (view_pos[0], view_pos[1] - 10 + 20*k - (t*2.5 % 20), view_pos[2]))
+    draw(airport_mesh)
+    draw(radar_mesh, model=placed(*airport.RADAR, t*1.5))
     draw(tower_shell)
     if tower.near(view_pos[0], view_pos[2], 30):
         at = tower.level(view_pos[1] - 1.65)
@@ -376,7 +386,7 @@ look_offset_yaw = 0.0
 cam_yaw = 0.0
 
 def on_key(win, key, sc, action, mods):
-    global save, last_mouse, chase_cam, px, pz, foot, yaw, pitch, look_offset_yaw, eye_y, depth, swimming
+    global save, last_mouse, chase_cam, px, pz, foot, yaw, pitch, look_offset_yaw, eye_y, depth, swimming, seated
     if action != glfw.PRESS:
         return
     if key == glfw.KEY_P:
@@ -441,6 +451,11 @@ def on_key(win, key, sc, action, mods):
             chase_cam = True
             last_mouse = None
             look_offset_yaw = 0.0
+    elif key == glfw.KEY_E and (seated or airport.seat_near(px, pz, foot)):
+        if seated:
+            (px, pz), seated = seated, None
+        else:
+            seated, (px, pz), yaw = (px, pz), airport.seat_near(px, pz, foot), 270.0
     elif key in (glfw.KEY_E, glfw.KEY_Q) and tower.in_lift(px, pz) and not (plane.occupied or car.occupied or ship.occupied):
         step = 1 if key == glfw.KEY_E else -1
         if mods & glfw.MOD_SHIFT:
@@ -576,14 +591,17 @@ while not glfw.window_should_close(window):
         last_mouse = mouse
         plane.update(dt)
         fwd, side = held(glfw.KEY_W) - held(glfw.KEY_S), held(glfw.KEY_D) - held(glfw.KEY_A)
+        if seated:
+            fwd = side = 0
         swimming = sea.in_water(px, pz, foot, depth)
         pace = (4.0 if held(glfw.KEY_LEFT_SHIFT) else 2.2) if swimming else (7 if held(glfw.KEY_LEFT_SHIFT) else 3.5)
         step = pace * dt / (math.hypot(fwd, side) or 1)
         a = math.radians(yaw)
-        px, pz, foot = campus.move(px, pz, foot, (math.cos(a)*fwd - math.sin(a)*side)*step,
+        if not seated:
+            px, pz, foot = campus.move(px, pz, foot, (math.cos(a)*fwd - math.sin(a)*side)*step,
                                    (math.sin(a)*fwd + math.cos(a)*side)*step)
-        px, pz = (max(-930, min(598, px)), pz if px < -227 else max(-380, min(370 if px > 232 else 233, pz)))
-        eye_y += (foot + 1.65 - eye_y) * min(1, dt * 14)
+        px, pz = (max(-1900, min(598, px)), pz if px < -227 else max(-380, min(370 if px > 232 else 233, pz)))
+        eye_y += (foot + (1.15 if seated else 1.65) - eye_y) * min(1, dt * 14)
         if swimming:
             dive = float(held(glfw.KEY_Q) or held(glfw.KEY_LEFT_CONTROL)) - float(held(glfw.KEY_SPACE))
             depth = max(0.0, min(6.8, depth + dive*2.5*dt))
@@ -603,6 +621,7 @@ while not glfw.window_should_close(window):
     else:
         guns.hammer.reset()
     update_girl_behavior(girl, girl_state, dt, px, pz, foot, armed)
+    girl2.update(dt)
     trigger = clicked or (cursor_locked and glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
                           and (plane.occupied or W.GUNS[guns.kind][3]))
     clicked = False
@@ -633,6 +652,12 @@ while not glfw.window_should_close(window):
             gun_info = f" | {W.GUNS[guns.kind][0]} {guns.ammo[guns.kind] if guns.kind != 3 else ('ready' if guns.hammer.state == 'held' else 'flying')} | 1/2/3 weapon, R reload/recall, click fire, right-click aim"
             if ice.height(px, pz) is not None:
                 hint = " | ANTARCTICA" + (" | G to reboard ship" if math.hypot(px-ship.x, pz-ship.z) < 45 else "")
+            if airport.inside(px, pz):
+                hint = " | SKYPORT AIRPORT"
+                if seated:
+                    hint = " | Seated: E to stand up"
+                elif airport.seat_near(px, pz, foot):
+                    hint = " | E to take this seat"
             if tower.near(px, pz):
                 n = tower.level(foot)
                 hint = f" | TOWER {n}/{tower.FLOORS}: {tower.theme(n)}" + (" | LIFT: E up, Q down, +Shift top/ground" if tower.in_lift(px, pz) else "")
@@ -663,6 +688,9 @@ while not glfw.window_should_close(window):
     if girl_state["phase"] != "squat" or is_human_visible(girl, cam_eye, view_dir, fov, w / h):
         girl.update(dt)
         draw_human(girl, proj, view)
+
+    if is_human_visible(girl2, cam_eye, view_dir, fov, w / h, max_dist=350.0):
+        draw_human(girl2, proj, view)
 
     glUniform1f(gloss_loc, 0.0)
     if guns.flash > 0 and guns.tracer:

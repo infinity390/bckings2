@@ -323,6 +323,8 @@ def floor_height(x, z, foot):
         hs.append(sea.floor(x, z))
     import tower, ice
     hs += tower.surfaces(x, z)
+    import airport
+    hs += airport.surfaces(x, z)
     if ice.height(x, z) is not None:
         hs.append(ice.height(x, z))
     return max([best] + [h for h in hs if h <= foot + .45])
@@ -342,6 +344,9 @@ def walls_near(x, z):
 
 def blocked(x, z, foot):
     if hits_girls_door(x, z, foot, girls_door_open):
+        return True
+    import airport
+    if airport.blocked(x, z, foot, RADIUS):
         return True
     import ice
     if ice.blocked(x, z, foot, RADIUS):
