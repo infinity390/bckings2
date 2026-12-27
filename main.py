@@ -17,6 +17,7 @@ from oak import build_oak_tree, OakMeshBuilder
 from aircraft import Aircraft, build_airframe, build_propeller, build_airfield, basis
 from human import update_girl_behavior, Human, girl_init
 from human.girl2 import AthleticGirl
+from record import ScreenRecorder
 
 VS = """#version 120
 attribute vec3 position, normal, color;
@@ -71,8 +72,8 @@ void main(){
   }
   vec3 q = s.xyz/s.w*0.5+0.5;
   float lit = 0.0;
-  for (int i=-1;i<=1;i++) for (int j=-1;j<=1;j++)
-    lit += q.z-0.0015 < texture2D(shadow, q.xy+vec2(i,j)/4096.0).r ? 1.0/9.0 : 0.0;
+  for (int i=0;i<2;i++) for (int j=0;j<2;j++)
+    lit += q.z-0.0015 < texture2D(shadow, q.xy+(vec2(i,j)-0.5)/2048.0).r ? 0.25 : 0.0;
   if (q.x<0.0||q.x>1.0||q.y<0.0||q.y>1.0) lit = 1.0;
   vec3 amb = mix(vec3(0.55,0.50,0.46), vec3(0.66,0.70,0.78), N.y*0.5+0.5);
   vec3 col = c*(amb + vec3(0.55,0.49,0.38)*max(dot(N,sun),0.0)*lit);
@@ -134,11 +135,25 @@ def is_human_visible(h, eye, fwd, fov_rad, aspect, max_dist=70.0, radius=2.2):
 
 if not glfw.init():
     raise RuntimeError("GLFW initialization failed")
-glfw.window_hint(glfw.SAMPLES, 4)
+glfw.window_hint(glfw.SAMPLES, 2)
+# Keep the fullscreen game running when it temporarily loses focus.
+glfw.window_hint(glfw.AUTO_ICONIFY, glfw.FALSE)
 BASE_TITLE = "College"
-window = glfw.create_window(1280, 800, BASE_TITLE, None, None)
+monitor = glfw.get_primary_monitor()
+if monitor is None:
+    glfw.terminate()
+    raise RuntimeError("No primary monitor found")
+mode = glfw.get_video_mode(monitor)
+window = glfw.create_window(
+    mode.size.width,
+    mode.size.height,
+    BASE_TITLE,
+    monitor,
+    None,
+)
 if not window:
-    raise RuntimeError("Window creation failed")
+    glfw.terminate()
+    raise RuntimeError("Fullscreen window creation failed")
 glfw.make_context_current(window)
 glfw.swap_interval(1)
 program = compileProgram(compileShader(VS, GL_VERTEX_SHADER), compileShader(FS, GL_FRAGMENT_SHADER), validate=False)
@@ -360,7 +375,9 @@ def scene(with_plane=True):
     draw(water_mesh)
     glUniform1f(gloss_loc, 0.0)
     for tx, tz in campus.TREES:
-        draw(oak if math.hypot(tx-px, tz-pz) < 45 else far_oak, (tx, 0, tz))
+        tree_dist = math.hypot(tx-px, tz-pz)
+        if tree_dist < 150:
+            draw(oak if tree_dist < 45 else far_oak, (tx, 0, tz))
     slide = campus.gate_open * 3.9
     draw(gates[0], (-slide, 0, 0))
     draw(gates[1], (slide, 0, 0))
@@ -465,18 +482,23 @@ def on_key(win, key, sc, action, mods):
     elif key == glfw.KEY_E and not (plane.occupied or car.occupied or ship.occupied):
         campus.toggle_girls_door(px, pz, foot)
     elif key == glfw.KEY_ESCAPE:
-        if glfw.get_input_mode(win, glfw.CURSOR) == glfw.CURSOR_DISABLED:
-            glfw.set_input_mode(win, glfw.CURSOR, glfw.CURSOR_NORMAL)
-        else:
-            glfw.set_window_should_close(win, True)
+        # ESC always releases the mouse; it never exits or pauses recording.
+        glfw.set_input_mode(win, glfw.CURSOR, glfw.CURSOR_NORMAL)
+        last_mouse = None
+
+    elif key == glfw.KEY_X:
+        glfw.set_window_should_close(win, True)
 
 clicked = False
 
 def on_click(win, button, action, mods):
     global last_mouse, clicked
-    if glfw.get_input_mode(win, glfw.CURSOR) == glfw.CURSOR_DISABLED:
-        clicked = button == glfw.MOUSE_BUTTON_LEFT and action == glfw.PRESS
+    if action != glfw.PRESS:
         return
+    if glfw.get_input_mode(win, glfw.CURSOR) == glfw.CURSOR_DISABLED:
+        clicked = button == glfw.MOUSE_BUTTON_LEFT
+        return
+    # First click after ESC only recaptures the mouse; it does not fire.
     glfw.set_input_mode(win, glfw.CURSOR, glfw.CURSOR_DISABLED)
     last_mouse = None
 
@@ -492,7 +514,7 @@ ortho = [1/75,0,0,0, 0,1/75,0,0, 0,0,-1/110,0, 0,0,-1,1]
 light = mul(ortho, view_matrix(far_eye, sun_yaw, sun_pitch))
 tex = glGenTextures(1)
 glBindTexture(GL_TEXTURE_2D, tex)
-glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 4096, 4096, 0, GL_DEPTH_COMPONENT, GL_FLOAT, None)
+glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 2048, 2048, 0, GL_DEPTH_COMPONENT, GL_FLOAT, None)
 for k, v in ((GL_TEXTURE_MIN_FILTER, GL_NEAREST), (GL_TEXTURE_MAG_FILTER, GL_NEAREST),
              (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)):
     glTexParameteri(GL_TEXTURE_2D, k, v)
@@ -502,7 +524,7 @@ glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 
 glDrawBuffer(GL_NONE)
 glReadBuffer(GL_NONE)
 glBindTexture(GL_TEXTURE_2D, 0)
-glViewport(0, 0, 4096, 4096)
+glViewport(0, 0, 2048, 2048)
 glClear(GL_DEPTH_BUFFER_BIT)
 matrix(mvp_loc, light)
 matrix(light_loc, light)
@@ -513,239 +535,252 @@ glReadBuffer(GL_BACK)
 glBindTexture(GL_TEXTURE_2D, tex)
 last, eye_y, title_timer = glfw.get_time(), 1.65, 0.0
 
-while not glfw.window_should_close(window):
-    glfw.poll_events()
-    now = glfw.get_time()
-    dt, last = min(now-last, .1), now
-    mouse = glfw.get_cursor_pos(window)
-    cursor_locked = glfw.get_input_mode(window, glfw.CURSOR) == glfw.CURSOR_DISABLED
+recorder = ScreenRecorder(
+    window,
+    "recording.mp4",
+    fps=60,
+    crf=18
+)
 
-    held = lambda k: glfw.get_key(window, k) == glfw.PRESS
-    campus.parked_car = None if car.occupied else (car.x, car.z)
-    if ship.occupied:
-        if cursor_locked and last_mouse:
-            look_offset_yaw += (mouse[0]-last_mouse[0])*.004
-        last_mouse = mouse
-        plane.update(dt)
-        ship.update(dt, float(held(glfw.KEY_W) or held(glfw.KEY_UP)) - float(held(glfw.KEY_S) or held(glfw.KEY_DOWN)),
-                    float(held(glfw.KEY_D) or held(glfw.KEY_RIGHT)) - float(held(glfw.KEY_A) or held(glfw.KEY_LEFT)))
-        px, pz, foot = ship.x, ship.z, sea.DECK
-        a = ship.heading + look_offset_yaw
-        if chase_cam:
-            left, up, fwd = basis(a, -.3, 0)
-            cam_eye = [(ship.x, 4.0, ship.z)[i] - fwd[i]*42 for i in range(3)]
-        else:
-            left, up, fwd = basis(a, -.08, 0)
-            bx, bz = ship.world(-250.8, 91)
-            cam_eye = (bx, sea.DECK+5.8, bz)
-        view = look_at_basis(cam_eye, tuple(-v for v in left), up, fwd)
-    elif car.occupied:
-        last_mouse = mouse
-        plane.update(dt)
-        gas = float(held(glfw.KEY_W) or held(glfw.KEY_UP)) - float(held(glfw.KEY_S) or held(glfw.KEY_DOWN))
-        turn = float(held(glfw.KEY_D) or held(glfw.KEY_RIGHT)) - float(held(glfw.KEY_A) or held(glfw.KEY_LEFT))
-        for _ in range(10):
-            car.update(dt/10, gas, turn, held(glfw.KEY_SPACE), [(plane.pos[0], plane.pos[2], 2.0)])
-        px, pz, foot = car.x, car.z, car.y
-        eye_y = foot + 1.65
-        turn_to = math.atan2(math.sin(car.yaw-cam_yaw), math.cos(car.yaw-cam_yaw))
-        cam_yaw += turn_to*min(1.0, dt*5)
-        if chase_cam:
-            left, up, fwd = basis(cam_yaw, car.pitch*.7 - .24, 0)
-            cam_eye = [(car.x, car.y+1.2, car.z)[i] - fwd[i]*8.5 for i in range(3)]
-            cam_eye[1] = max(cam_eye[1], hills.height(cam_eye[0], cam_eye[2]) + .6)
-        else:
-            left, up, fwd = basis(car.yaw, car.pitch, car.roll)
-            cam_eye = car.local(0, 1.35, .9)
-        view = look_at_basis(cam_eye, tuple(-v for v in left), up, fwd)
-    elif plane.occupied:
-        if cursor_locked and last_mouse:
-            look_offset_yaw += (mouse[0] - last_mouse[0]) * 0.004
-        last_mouse = mouse
-        if not held(glfw.KEY_C):
-            look_offset_yaw *= max(0.0, 1.0 - dt * 3.0)
-        axis = lambda pos, neg: float(held(pos)) - float(held(neg))
-        for _ in range(4):
-            plane.update(dt / 4, axis(glfw.KEY_W, glfw.KEY_S),
-                         held(glfw.KEY_B) or held(glfw.KEY_SPACE),
-                         axis(glfw.KEY_UP, glfw.KEY_DOWN), axis(glfw.KEY_RIGHT, glfw.KEY_LEFT),
-                         axis(glfw.KEY_D, glfw.KEY_A))
-        px, py, pz = plane.pos
-        foot = max(0.0, py - plane.ground_y)
-        if chase_cam:
-            turn = math.atan2(math.sin(plane.yaw - cam_yaw), math.cos(plane.yaw - cam_yaw))
-            cam_yaw += turn * min(1.0, dt * 4)
-            a, b = cam_yaw + look_offset_yaw, plane.pitch * 0.6 - 0.22
-            left, up, fwd = basis(a, b, 0)
-            cam_eye = [plane.pos[i] - fwd[i] * 15 + (0, 1.0, 0)[i] for i in range(3)]
-            cam_eye[1] = max(0.6, cam_eye[1])
-        else:
-            left, up, fwd = basis(plane.yaw + look_offset_yaw, plane.pitch, plane.roll)
-            cam_eye = plane.cockpit_pos()
-            cam_yaw = plane.yaw
-        view = look_at_basis(cam_eye, tuple(-v for v in left), up, fwd)
-    else:
-        if cursor_locked and last_mouse:
-            yaw += (mouse[0] - last_mouse[0]) * 0.12
-            pitch = max(-85, min(85, pitch - (mouse[1] - last_mouse[1]) * 0.12))
-        last_mouse = mouse
-        plane.update(dt)
-        fwd, side = held(glfw.KEY_W) - held(glfw.KEY_S), held(glfw.KEY_D) - held(glfw.KEY_A)
-        if seated:
-            fwd = side = 0
-        swimming = sea.in_water(px, pz, foot, depth)
-        pace = (4.0 if held(glfw.KEY_LEFT_SHIFT) else 2.2) if swimming else (7 if held(glfw.KEY_LEFT_SHIFT) else 3.5)
-        step = pace * dt / (math.hypot(fwd, side) or 1)
-        a = math.radians(yaw)
-        if not seated:
-            px, pz, foot = campus.move(px, pz, foot, (math.cos(a)*fwd - math.sin(a)*side)*step,
-                                   (math.sin(a)*fwd + math.cos(a)*side)*step)
-        px, pz = (max(-1900, min(598, px)), pz if px < -227 else max(-380, min(370 if px > 232 else 233, pz)))
-        eye_y += (foot + (1.15 if seated else 1.65) - eye_y) * min(1, dt * 14)
-        if swimming:
-            dive = float(held(glfw.KEY_Q) or held(glfw.KEY_LEFT_CONTROL)) - float(held(glfw.KEY_SPACE))
-            depth = max(0.0, min(6.8, depth + dive*2.5*dt))
-            eye_y = -.1 - depth + (math.sin(now*2.2)*.06 if depth < .3 else 0)
-        else:
-            depth = 0.0
-        cam_eye = (px, eye_y, pz)
-        view = view_matrix(cam_eye, math.radians(yaw), math.radians(pitch))
+try:
+    while not glfw.window_should_close(window):
+        glfw.poll_events()
+        now = glfw.get_time()
+        dt, last = min(now-last, .1), now
+        mouse = glfw.get_cursor_pos(window)
+        cursor_locked = glfw.get_input_mode(window, glfw.CURSOR) == glfw.CURSOR_DISABLED
 
-    view_dir, view_pos = (-view[2], -view[6], -view[10]), tuple(cam_eye)
-    for d in forest.DEER:
-        d.update(dt, px, pz)
-    guns.update(dt)
-    armed = not (plane.occupied or car.occupied or ship.occupied or swimming)
-    if armed:
-        guns.hammer.update(dt, cam_eye, forest.DEER)
-    else:
-        guns.hammer.reset()
-    update_girl_behavior(girl, girl_state, dt, px, pz, foot, armed)
-    girl2.update(dt)
-    trigger = clicked or (cursor_locked and glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
-                          and (plane.occupied or W.GUNS[guns.kind][3]))
-    clicked = False
-    if armed and trigger:
-        left, up, fwd = basis(math.radians(yaw), math.radians(pitch), 0)
-        guns.shoot(cam_eye, fwd)
-    elif plane.occupied and not plane.on_ground and (trigger or held(glfw.KEY_F)):
-        guns.shoot(plane.local_to_world((0, 0, 5)), basis(plane.yaw, plane.pitch, 0)[2], flying=True)
-
-    title_timer += dt
-    if title_timer >= 0.15:
-        title_timer = 0.0
+        held = lambda k: glfw.get_key(window, k) == glfw.PRESS
+        campus.parked_car = None if car.occupied else (car.x, car.z)
         if ship.occupied:
-            glfw.set_window_title(window, f"{BASE_TITLE} | SHIP {abs(ship.speed)*1.94:4.1f} knots | W/S throttle, A/D rudder, V view, mouse look, G leave helm (at the ice: G then J to go ashore)")
+            if cursor_locked and last_mouse:
+                look_offset_yaw += (mouse[0]-last_mouse[0])*.004
+            last_mouse = mouse
+            plane.update(dt)
+            ship.update(dt, float(held(glfw.KEY_W) or held(glfw.KEY_UP)) - float(held(glfw.KEY_S) or held(glfw.KEY_DOWN)),
+                        float(held(glfw.KEY_D) or held(glfw.KEY_RIGHT)) - float(held(glfw.KEY_A) or held(glfw.KEY_LEFT)))
+            px, pz, foot = ship.x, ship.z, sea.DECK
+            a = ship.heading + look_offset_yaw
+            if chase_cam:
+                left, up, fwd = basis(a, -.3, 0)
+                cam_eye = [(ship.x, 4.0, ship.z)[i] - fwd[i]*42 for i in range(3)]
+            else:
+                left, up, fwd = basis(a, -.08, 0)
+                bx, bz = ship.world(-250.8, 91)
+                cam_eye = (bx, sea.DECK+5.8, bz)
+            view = look_at_basis(cam_eye, tuple(-v for v in left), up, fwd)
         elif car.occupied:
-            glfw.set_window_title(window, f"{BASE_TITLE} | CAR {abs(car.speed)*3.6:3.0f} km/h | W/S gas, brake/reverse, A/D steer, Space handbrake, V view, R reset, G exit")
-        elif swimming:
-            glfw.set_window_title(window, f"{BASE_TITLE} | SWIMMING depth {depth:3.1f} m | WASD swim, Shift faster, Q/Ctrl dive, Space rise, G climb aboard (near ship)")
+            last_mouse = mouse
+            plane.update(dt)
+            gas = float(held(glfw.KEY_W) or held(glfw.KEY_UP)) - float(held(glfw.KEY_S) or held(glfw.KEY_DOWN))
+            turn = float(held(glfw.KEY_D) or held(glfw.KEY_RIGHT)) - float(held(glfw.KEY_A) or held(glfw.KEY_LEFT))
+            for _ in range(10):
+                car.update(dt/10, gas, turn, held(glfw.KEY_SPACE), [(plane.pos[0], plane.pos[2], 2.0)])
+            px, pz, foot = car.x, car.z, car.y
+            eye_y = foot + 1.65
+            turn_to = math.atan2(math.sin(car.yaw-cam_yaw), math.cos(car.yaw-cam_yaw))
+            cam_yaw += turn_to*min(1.0, dt*5)
+            if chase_cam:
+                left, up, fwd = basis(cam_yaw, car.pitch*.7 - .24, 0)
+                cam_eye = [(car.x, car.y+1.2, car.z)[i] - fwd[i]*8.5 for i in range(3)]
+                cam_eye[1] = max(cam_eye[1], hills.height(cam_eye[0], cam_eye[2]) + .6)
+            else:
+                left, up, fwd = basis(car.yaw, car.pitch, car.roll)
+                cam_eye = car.local(0, 1.35, .9)
+            view = look_at_basis(cam_eye, tuple(-v for v in left), up, fwd)
         elif plane.occupied:
-            mode = "CHASE" if chase_cam else "COCKPIT"
-            glfw.set_window_title(
-                window,
-                f"{BASE_TITLE} | {mode} | THR {int(plane.throttle*100)}% | SPD {plane.speed:4.1f} | ALT {plane.pos[1]:5.1f} | Arrows fly, W/S power, A/D rudder, Space brake, V view, R reset, F/click fire, G exit {plane.message}",
-            )
+            if cursor_locked and last_mouse:
+                look_offset_yaw += (mouse[0] - last_mouse[0]) * 0.004
+            last_mouse = mouse
+            if not held(glfw.KEY_C):
+                look_offset_yaw *= max(0.0, 1.0 - dt * 3.0)
+            axis = lambda pos, neg: float(held(pos)) - float(held(neg))
+            for _ in range(4):
+                plane.update(dt / 4, axis(glfw.KEY_W, glfw.KEY_S),
+                             held(glfw.KEY_B) or held(glfw.KEY_SPACE),
+                             axis(glfw.KEY_UP, glfw.KEY_DOWN), axis(glfw.KEY_RIGHT, glfw.KEY_LEFT),
+                             axis(glfw.KEY_D, glfw.KEY_A))
+            px, py, pz = plane.pos
+            foot = max(0.0, py - plane.ground_y)
+            if chase_cam:
+                turn = math.atan2(math.sin(plane.yaw - cam_yaw), math.cos(plane.yaw - cam_yaw))
+                cam_yaw += turn * min(1.0, dt * 4)
+                a, b = cam_yaw + look_offset_yaw, plane.pitch * 0.6 - 0.22
+                left, up, fwd = basis(a, b, 0)
+                cam_eye = [plane.pos[i] - fwd[i] * 15 + (0, 1.0, 0)[i] for i in range(3)]
+                cam_eye[1] = max(0.6, cam_eye[1])
+            else:
+                left, up, fwd = basis(plane.yaw + look_offset_yaw, plane.pitch, plane.roll)
+                cam_eye = plane.cockpit_pos()
+                cam_yaw = plane.yaw
+            view = look_at_basis(cam_eye, tuple(-v for v in left), up, fwd)
         else:
-            near_plane = math.hypot(px - plane.pos[0], pz - plane.pos[2]) < 10.0
-            hint = " | G to sail, J to jump in" if ship.aboard(px, pz, foot) else " | Press G to drive" if math.hypot(px-car.x, pz-car.z) < 4.5 else " | Press G to board aircraft" if near_plane else ""
-            gun_info = f" | {W.GUNS[guns.kind][0]} {guns.ammo[guns.kind] if guns.kind != 3 else ('ready' if guns.hammer.state == 'held' else 'flying')} | 1/2/3 weapon, R reload/recall, click fire, right-click aim"
-            if ice.height(px, pz) is not None:
-                hint = " | ANTARCTICA" + (" | G to reboard ship" if math.hypot(px-ship.x, pz-ship.z) < 45 else "")
-            if airport.inside(px, pz):
-                hint = " | SKYPORT AIRPORT"
-                if seated:
-                    hint = " | Seated: E to stand up"
-                elif airport.seat_near(px, pz, foot):
-                    hint = " | E to take this seat"
-            if tower.near(px, pz):
-                n = tower.level(foot)
-                hint = f" | TOWER {n}/{tower.FLOORS}: {tower.theme(n)}" + (" | LIFT: E up, Q down, +Shift top/ground" if tower.in_lift(px, pz) else "")
-            glfw.set_window_title(window, f"{BASE_TITLE} | WASD walk, Shift run, P save, Esc{hint}{gun_info} {plane.message}")
+            if cursor_locked and last_mouse:
+                yaw += (mouse[0] - last_mouse[0]) * 0.12
+                pitch = max(-85, min(85, pitch - (mouse[1] - last_mouse[1]) * 0.12))
+            last_mouse = mouse
+            plane.update(dt)
+            fwd, side = held(glfw.KEY_W) - held(glfw.KEY_S), held(glfw.KEY_D) - held(glfw.KEY_A)
+            if seated:
+                fwd = side = 0
+            swimming = sea.in_water(px, pz, foot, depth)
+            pace = (4.0 if held(glfw.KEY_LEFT_SHIFT) else 2.2) if swimming else (7 if held(glfw.KEY_LEFT_SHIFT) else 3.5)
+            step = pace * dt / (math.hypot(fwd, side) or 1)
+            a = math.radians(yaw)
+            if not seated:
+                px, pz, foot = campus.move(px, pz, foot, (math.cos(a)*fwd - math.sin(a)*side)*step,
+                                       (math.sin(a)*fwd + math.cos(a)*side)*step)
+            px, pz = (max(-1900, min(598, px)), pz if px < -227 else max(-380, min(370 if px > 232 else 233, pz)))
+            eye_y += (foot + (1.15 if seated else 1.65) - eye_y) * min(1, dt * 14)
+            if swimming:
+                dive = float(held(glfw.KEY_Q) or held(glfw.KEY_LEFT_CONTROL)) - float(held(glfw.KEY_SPACE))
+                depth = max(0.0, min(6.8, depth + dive*2.5*dt))
+                eye_y = -.1 - depth + (math.sin(now*2.2)*.06 if depth < .3 else 0)
+            else:
+                depth = 0.0
+            cam_eye = (px, eye_y, pz)
+            view = view_matrix(cam_eye, math.radians(yaw), math.radians(pitch))
 
-    near = abs(px) < 7 and abs(pz - 40) < (18 if car.occupied else 7) and foot < 1
-    campus.gate_open = max(0, min(1, campus.gate_open + (dt if near else -dt) * 0.8))
-
-    campus.update_girls_door(dt)
-
-    w, h = glfw.get_framebuffer_size(window)
-    w, h = max(w, 1), max(h, 1)
-    aiming = armed and glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_RIGHT) == glfw.PRESS
-    guns.aim += (float(aiming) - guns.aim) * min(1.0, dt * 12)
-    fov = math.radians(65 + (min(plane.speed, 60.0) / 60.0) * 10.0 if plane.occupied else 65.0 - 18*guns.aim)
-    proj = perspective(fov, w/h, .08, 1500)
-    m = mul(proj, view)
-    glViewport(0, 0, w, h)
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-    matrix(mvp_loc, m)
-    glUniform3f(eye_loc, *cam_eye)
-    glDepthMask(GL_FALSE)
-    glUniform1f(gloss_loc, -1.0)
-    draw(sky_mesh, model=moved(*cam_eye))
-    glDepthMask(GL_TRUE)
-    scene()
-
-    if girl_state["phase"] != "squat" or is_human_visible(girl, cam_eye, view_dir, fov, w / h):
-        girl.update(dt)
-        draw_human(girl, proj, view)
-
-    if is_human_visible(girl2, cam_eye, view_dir, fov, w / h, max_dist=350.0):
-        draw_human(girl2, proj, view)
-
-    glUniform1f(gloss_loc, 0.0)
-    if guns.flash > 0 and guns.tracer:
-        start, d, reach = guns.tracer
-        side = basis(math.atan2(d[2], d[0]), math.asin(d[1]), 0)
-        r = tuple(-v for v in side[0])
-        off = (0, -1.0) if plane.occupied else (.15*(1-guns.aim), -.13+.02*guns.aim)
-        a = [start[i] + r[i]*off[0] + side[1][i]*off[1] + d[i]*1.0 for i in range(3)]
-        b = [start[i] + d[i]*reach - a[i] for i in range(3)]
-        n = math.sqrt(sum(v*v for v in b)) or 1
-        draw(beam, model=frame_matrix(a, r, side[1], [v/n for v in b], .025, .025, n))
-    hm = guns.hammer
-    if hm.state != "held":                              # spinning end over end
-        left, up, fwd = basis(math.radians(yaw), 0, 0)
-        c, s = math.cos(hm.spin), math.sin(hm.spin)
-        u = [up[i]*c + fwd[i]*s for i in range(3)]
-        v = [fwd[i]*c - up[i]*s for i in range(3)]
-        draw(hammer_mesh, model=frame_matrix(hm.pos, tuple(-a for a in left), u, v, 1.8, 1.8, 1.8))
-    if hm.strike_time > 0:                              # lightning where it lands
-        x, y, z = hm.strike
-        for k in range(8):
-            jx, jz = math.sin(k*9.7 + now*40)*.25, math.cos(k*7.3 + now*40)*.25
-            draw(beam, model=frame_matrix((x+jx, y+k*.8, z+jz), (1,0,0), (0,0,1), (0,1,0), .07, .07, .9))
-    if armed or (plane.occupied and not plane.on_ground):
-        glClear(GL_DEPTH_BUFFER_BIT)
+        view_dir, view_pos = (-view[2], -view[6], -view[10]), tuple(cam_eye)
+        for d in forest.DEER:
+            d.update(dt, px, pz)
+        guns.update(dt)
+        armed = not (plane.occupied or car.occupied or ship.occupied or swimming)
         if armed:
-            left, up, fwd = basis(math.radians(yaw), math.radians(pitch), 0)
-            right = tuple(-v for v in left)
-            walk = 1.0 if any(held(k) for k in (glfw.KEY_W, glfw.KEY_A, glfw.KEY_S, glfw.KEY_D)) else .15
-            ads, dip = guns.aim, math.sin(math.pi*guns.reloading)
-            ox = .17*(1-ads) + math.sin(now*5)*.006*walk*(1-ads)
-            oy = -.15*(1-ads) - (.108 if guns.kind == 2 else .083)*ads + abs(math.cos(now*5))*.007*walk - .2*dip
-            oz = .46 - .05*guns.kick
-            grip = [cam_eye[i] + right[i]*ox + up[i]*(oy + .012*guns.kick) + fwd[i]*oz for i in range(3)]
-            glUniform1f(gloss_loc, .35)
-            if guns.kind != 3 or hm.state == "held":
-                size = .65 if guns.kind == 3 else 1.0           # the hammer is big up close
-                draw(gun_meshes[guns.kind], model=frame_matrix(grip, right, up, fwd, size, size, size))
-            if guns.flash > 0:
-                tip = [grip[i] + up[i]*.042 + fwd[i]*W.MUZZLE[guns.kind] for i in range(3)]
-                draw(flash_mesh, model=frame_matrix(tip, right, up, fwd))
-            glUniform1f(gloss_loc, 0.0)
+            guns.hammer.update(dt, cam_eye, forest.DEER)
         else:
-            left, up, fwd = basis(plane.yaw, plane.pitch, 0)
-            right = tuple(-v for v in left)
-        origin = plane.local_to_world((0, 0, 5)) if plane.occupied else cam_eye
-        dist = 40 if plane.occupied else 1
-        aim = [origin[i] + fwd[i]*dist for i in range(3)]
-        size = dist*.012
-        draw(beam, model=frame_matrix(aim, right, up, fwd, size, size*.15, .001))
-        draw(beam, model=frame_matrix(aim, right, up, fwd, size*.15, size, .001))
-    if save:
-        glPixelStorei(GL_PACK_ALIGNMENT, 1)
-        px_data = glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE)
-        Image.frombytes("RGB", (w, h), px_data).transpose(Image.Transpose.FLIP_TOP_BOTTOM).save("scene.png")
-        save = False
-    glfw.swap_buffers(window)
-glfw.terminate()
+            guns.hammer.reset()
+        update_girl_behavior(girl, girl_state, dt, px, pz, foot, armed)
+        girl2.update(dt)
+        trigger = clicked or (cursor_locked and glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
+                              and (plane.occupied or W.GUNS[guns.kind][3]))
+        clicked = False
+        if armed and trigger:
+            left, up, fwd = basis(math.radians(yaw), math.radians(pitch), 0)
+            guns.shoot(cam_eye, fwd)
+        elif plane.occupied and not plane.on_ground and (trigger or held(glfw.KEY_F)):
+            guns.shoot(plane.local_to_world((0, 0, 5)), basis(plane.yaw, plane.pitch, 0)[2], flying=True)
+
+        title_timer += dt
+        if title_timer >= 0.15:
+            title_timer = 0.0
+            if ship.occupied:
+                glfw.set_window_title(window, f"{BASE_TITLE} | SHIP {abs(ship.speed)*1.94:4.1f} knots | W/S throttle, A/D rudder, V view, mouse look, G leave helm (at the ice: G then J to go ashore)")
+            elif car.occupied:
+                glfw.set_window_title(window, f"{BASE_TITLE} | CAR {abs(car.speed)*3.6:3.0f} km/h | W/S gas, brake/reverse, A/D steer, Space handbrake, V view, R reset, G exit")
+            elif swimming:
+                glfw.set_window_title(window, f"{BASE_TITLE} | SWIMMING depth {depth:3.1f} m | WASD swim, Shift faster, Q/Ctrl dive, Space rise, G climb aboard (near ship)")
+            elif plane.occupied:
+                mode = "CHASE" if chase_cam else "COCKPIT"
+                glfw.set_window_title(
+                    window,
+                    f"{BASE_TITLE} | {mode} | THR {int(plane.throttle*100)}% | SPD {plane.speed:4.1f} | ALT {plane.pos[1]:5.1f} | Arrows fly, W/S power, A/D rudder, Space brake, V view, R reset, F/click fire, G exit {plane.message}",
+                )
+            else:
+                near_plane = math.hypot(px - plane.pos[0], pz - plane.pos[2]) < 10.0
+                hint = " | G to sail, J to jump in" if ship.aboard(px, pz, foot) else " | Press G to drive" if math.hypot(px-car.x, pz-car.z) < 4.5 else " | Press G to board aircraft" if near_plane else ""
+                gun_info = f" | {W.GUNS[guns.kind][0]} {guns.ammo[guns.kind] if guns.kind != 3 else ('ready' if guns.hammer.state == 'held' else 'flying')} | 1/2/3 weapon, R reload/recall, click fire, right-click aim"
+                if ice.height(px, pz) is not None:
+                    hint = " | ANTARCTICA" + (" | G to reboard ship" if math.hypot(px-ship.x, pz-ship.z) < 45 else "")
+                if airport.inside(px, pz):
+                    hint = " | SKYPORT AIRPORT"
+                    if seated:
+                        hint = " | Seated: E to stand up"
+                    elif airport.seat_near(px, pz, foot):
+                        hint = " | E to take this seat"
+                if tower.near(px, pz):
+                    n = tower.level(foot)
+                    hint = f" | TOWER {n}/{tower.FLOORS}: {tower.theme(n)}" + (" | LIFT: E up, Q down, +Shift top/ground" if tower.in_lift(px, pz) else "")
+                glfw.set_window_title(window, f"{BASE_TITLE} | WASD walk, Shift run, P save, Esc{hint}{gun_info} {plane.message}")
+
+        near = abs(px) < 7 and abs(pz - 40) < (18 if car.occupied else 7) and foot < 1
+        campus.gate_open = max(0, min(1, campus.gate_open + (dt if near else -dt) * 0.8))
+
+        campus.update_girls_door(dt)
+
+        w, h = glfw.get_framebuffer_size(window)
+        w, h = max(w, 1), max(h, 1)
+        aiming = armed and glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_RIGHT) == glfw.PRESS
+        guns.aim += (float(aiming) - guns.aim) * min(1.0, dt * 12)
+        fov = math.radians(65 + (min(plane.speed, 60.0) / 60.0) * 10.0 if plane.occupied else 65.0 - 18*guns.aim)
+        proj = perspective(fov, w/h, .08, 1500)
+        m = mul(proj, view)
+        glViewport(0, 0, w, h)
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+        matrix(mvp_loc, m)
+        glUniform3f(eye_loc, *cam_eye)
+        glDepthMask(GL_FALSE)
+        glUniform1f(gloss_loc, -1.0)
+        draw(sky_mesh, model=moved(*cam_eye))
+        glDepthMask(GL_TRUE)
+        scene()
+
+        if girl_state["phase"] != "squat" or is_human_visible(girl, cam_eye, view_dir, fov, w / h):
+            girl.update(dt)
+            draw_human(girl, proj, view)
+
+        if is_human_visible(girl2, cam_eye, view_dir, fov, w / h, max_dist=350.0):
+            draw_human(girl2, proj, view)
+
+        glUniform1f(gloss_loc, 0.0)
+        if guns.flash > 0 and guns.tracer:
+            start, d, reach = guns.tracer
+            side = basis(math.atan2(d[2], d[0]), math.asin(d[1]), 0)
+            r = tuple(-v for v in side[0])
+            off = (0, -1.0) if plane.occupied else (.15*(1-guns.aim), -.13+.02*guns.aim)
+            a = [start[i] + r[i]*off[0] + side[1][i]*off[1] + d[i]*1.0 for i in range(3)]
+            b = [start[i] + d[i]*reach - a[i] for i in range(3)]
+            n = math.sqrt(sum(v*v for v in b)) or 1
+            draw(beam, model=frame_matrix(a, r, side[1], [v/n for v in b], .025, .025, n))
+        hm = guns.hammer
+        if hm.state != "held":                              # spinning end over end
+            left, up, fwd = basis(math.radians(yaw), 0, 0)
+            c, s = math.cos(hm.spin), math.sin(hm.spin)
+            u = [up[i]*c + fwd[i]*s for i in range(3)]
+            v = [fwd[i]*c - up[i]*s for i in range(3)]
+            draw(hammer_mesh, model=frame_matrix(hm.pos, tuple(-a for a in left), u, v, 1.8, 1.8, 1.8))
+        if hm.strike_time > 0:                              # lightning where it lands
+            x, y, z = hm.strike
+            for k in range(8):
+                jx, jz = math.sin(k*9.7 + now*40)*.25, math.cos(k*7.3 + now*40)*.25
+                draw(beam, model=frame_matrix((x+jx, y+k*.8, z+jz), (1,0,0), (0,0,1), (0,1,0), .07, .07, .9))
+        if armed or (plane.occupied and not plane.on_ground):
+            glClear(GL_DEPTH_BUFFER_BIT)
+            if armed:
+                left, up, fwd = basis(math.radians(yaw), math.radians(pitch), 0)
+                right = tuple(-v for v in left)
+                walk = 1.0 if any(held(k) for k in (glfw.KEY_W, glfw.KEY_A, glfw.KEY_S, glfw.KEY_D)) else .15
+                ads, dip = guns.aim, math.sin(math.pi*guns.reloading)
+                ox = .17*(1-ads) + math.sin(now*5)*.006*walk*(1-ads)
+                oy = -.15*(1-ads) - (.108 if guns.kind == 2 else .083)*ads + abs(math.cos(now*5))*.007*walk - .2*dip
+                oz = .46 - .05*guns.kick
+                grip = [cam_eye[i] + right[i]*ox + up[i]*(oy + .012*guns.kick) + fwd[i]*oz for i in range(3)]
+                glUniform1f(gloss_loc, .35)
+                if guns.kind != 3 or hm.state == "held":
+                    size = .65 if guns.kind == 3 else 1.0           # the hammer is big up close
+                    draw(gun_meshes[guns.kind], model=frame_matrix(grip, right, up, fwd, size, size, size))
+                if guns.flash > 0:
+                    tip = [grip[i] + up[i]*.042 + fwd[i]*W.MUZZLE[guns.kind] for i in range(3)]
+                    draw(flash_mesh, model=frame_matrix(tip, right, up, fwd))
+                glUniform1f(gloss_loc, 0.0)
+            else:
+                left, up, fwd = basis(plane.yaw, plane.pitch, 0)
+                right = tuple(-v for v in left)
+            origin = plane.local_to_world((0, 0, 5)) if plane.occupied else cam_eye
+            dist = 40 if plane.occupied else 1
+            aim = [origin[i] + fwd[i]*dist for i in range(3)]
+            size = dist*.012
+            draw(beam, model=frame_matrix(aim, right, up, fwd, size, size*.15, .001))
+            draw(beam, model=frame_matrix(aim, right, up, fwd, size*.15, size, .001))
+        if save:
+            glPixelStorei(GL_PACK_ALIGNMENT, 1)
+            px_data = glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE)
+            Image.frombytes("RGB", (w, h), px_data).transpose(Image.Transpose.FLIP_TOP_BOTTOM).save("scene.png")
+            save = False
+        # Capture the completed back buffer before presenting it.
+        # Keep this before swap_buffers: GL_BACK is the newly rendered frame.
+        recorder.capture()
+        glfw.swap_buffers(window)
+finally:
+    recorder.close()  # flush H.264 encoder and finalize the MP4
+    glfw.terminate()
