@@ -1,44 +1,65 @@
 # BCKings2
 
-**BCKings2** is an experimental 3D first-person game built with Python, GLFW and OpenGL. It features a large explorable environment with procedural geometry, on-foot exploration, vehicles, aircraft, a drivable ship, wildlife and weapons.
+**BCKings2** is an experimental 3D first-person game built with Python, GLFW and OpenGL. It combines on-foot exploration, a large procedural world, vehicles, aircraft, an airport, wildlife and weapons in one continuous environment.
 
-The current game window is titled **College**.
+The game window is titled **College**. The project is an evolving personal game-engine and world-building experiment.
 
-> **Content notice:** This project contains adult nudity and sexualized character content. It is intended for adults (18+) and is not suitable for minors.
+> **Content notice:** This project contains adult nudity and sexualized character content. Intended for adults (18+) only.
 
 ## Features
 
-- **First-person exploration** - walk, run, swim and dive through a connected environment.
-- **College campus** - a three-floor college building with classrooms, corridors, stairs, gates and interactive doors.
-- **Large outdoor world** - procedural hills, roads, coast, beach, forest, ponds and open water.
-- **Wildlife** - roaming deer, grazing behaviour and penguins in the Antarctic region.
-- **The Great Tower** - a 30-floor tower with themed interiors, stairs, a lift and a roof deck.
-- **Aircraft** - board and fly a propeller aircraft with cockpit and chase-camera views.
-- **Cars** - drive with steering, braking and a handbrake.
-- **Ship** - board and pilot a ship along the coast.
-- **Weapons** - pistol, rifle and Mjölnir, with aiming, ammunition, reloading and firing effects.
-- **Procedural human character** - generated character geometry, a joint hierarchy, animations and proximity-triggered behaviour.
-- **Custom OpenGL rendering** - shaders, lighting, fog, water effects and shadow mapping.
-- **Screenshot capture** - save the current scene to `scene.png`.
+### 🌍 Explore a Large World
+- First-person movement with walking, running, swimming and diving.
+- A college campus with multi-floor buildings, classrooms, corridors, gates and interactive doors.
+- Procedural outdoor terrain with hills, roads, coastline, beaches, forests and open water.
+- An Antarctic region with ice terrain, snow and penguins.
+- The Great Tower: a 30-floor structure with themed floors, stairs, a lift and rooftop access.
 
-Most environment and character geometry is generated procedurally in Python.
+### ✈️ Travel by Land, Sea and Air
+- **Cars:** Enter, drive, steer, brake and use the handbrake.
+- **Aircraft:** Fly a propeller aircraft with throttle, pitch, roll and rudder controls.
+- **Ships:** Navigate along the coastline with throttle, rudder and docking.
+- **Skyport:** An airport environment with a terminal, control tower, radar, runway, hangars, parked aircraft, airliners and a car park.
+
+### 🦌 Wildlife and Characters
+- Procedurally generated human characters.
+- Skeletal hierarchy and character animation.
+- Character behaviour and animation updates.
+- Deer with roaming behaviour.
+- Penguins in the Antarctic region.
+
+### ⚔️ Weapons and Effects
+- Pistol.
+- Rifle.
+- Mjölnir.
+- Aiming, ammunition, reloading and firing effects.
+- Projectile behaviour and lightning effects.
+
+### 🎮 Rendering and Capture
+- Custom OpenGL renderer using GLSL shaders.
+- Procedural meshes and geometry.
+- Lighting, fog and animated water.
+- Shadow mapping.
+- Screenshot capture.
+- Automatic MP4 gameplay recording using H.264 encoding.
 
 ## Requirements
 
-- Python 3
+- Python 3.9+
 - GLFW
 - PyOpenGL
 - NumPy
 - Pillow
-- A desktop environment with a working OpenGL driver
+- PyAV
+- A desktop environment with a compatible OpenGL driver.
 
 Install dependencies:
 
 ```bash
-python -m pip install glfw PyOpenGL numpy Pillow
+python -m pip install glfw PyOpenGL numpy Pillow av
 ```
 
-## Run
+## Installation and Running
 
 ```bash
 git clone https://github.com/infinity390/bckings2.git
@@ -46,85 +67,121 @@ cd bckings2
 python main.py
 ```
 
-Run from the repository root so Python can import the game modules.
+The game launches in fullscreen mode.
 
 ## Controls
 
-### On foot
+### On Foot
 
-| Input | Action |
+| Key | Action |
 |---|---|
-| WASD | Move |
+| W / A / S / D | Movement |
 | Shift | Run |
 | Mouse | Look around |
-| Left mouse | Fire |
-| Right mouse | Aim |
-| 1 / 2 / 3 | Select pistol / rifle / Mjölnir |
-| R | Reload or recall Mjölnir |
-| G | Enter or leave a nearby vehicle |
+| Left Click | Fire |
+| Right Click | Aim |
+| 1 / 2 / 3 | Select weapon |
+| R | Reload / Recall Mjölnir |
+| G | Enter / Exit vehicle |
 | V | Toggle chase camera |
 | P | Save screenshot |
-| E | Interact with doors or tower lift |
-| Q | Descend in water or use tower lift |
+| E | Interact with objects |
+| Q | Descend / Tower lift |
 | Space | Rise while swimming |
-| Esc | Release cursor; press again to close |
+| Esc | Release mouse cursor |
+| Click after Esc | Recapture mouse |
+| X | Exit game |
 
 ### Aircraft
 
-| Input | Action |
+| Key | Action |
 |---|---|
-| G | Board / leave aircraft |
+| G | Enter / Exit aircraft |
 | W / S | Throttle |
-| Arrow keys | Pitch and roll |
+| Arrow Keys | Pitch and roll |
 | A / D | Rudder |
 | Space / B | Brake |
 | V | Toggle cockpit / chase view |
-| F / left mouse | Fire while airborne |
+| F / Left Click | Fire while airborne |
 | R | Reset aircraft |
-
-Land and stop before leaving the aircraft.
 
 ### Car
 
-| Input | Action |
+| Key | Action |
 |---|---|
-| G | Enter / leave |
-| W / S | Accelerate / brake or reverse |
-| A / D | Steer |
+| G | Enter / Exit |
+| W / S | Accelerate / Brake |
+| A / D | Steering |
 | Space | Handbrake |
-| V | Toggle chase camera |
+| V | Chase camera |
 | R | Reset car |
 
 ### Ship
 
-| Input | Action |
+| Key | Action |
 |---|---|
-| G | Board / leave helm |
+| G | Board / Leave helm |
 | W / S | Throttle |
 | A / D | Rudder |
 | Mouse | Look around |
-| V | Toggle chase camera |
+| V | Chase camera |
 | J | Step ashore near the ice |
 
 ### Swimming
 
-| Input | Action |
+| Key | Action |
 |---|---|
 | WASD | Swim |
 | Shift | Swim faster |
 | Q / Ctrl | Dive |
 | Space | Rise |
-| G | Climb aboard the nearby ship |
+| G | Climb aboard nearby ship |
 
-Press **P** to capture a screenshot. The image is saved as `scene.png` in the working directory.
+### Tower
 
-## Project structure
+| Key | Action |
+|---|---|
+| E | Go up one floor |
+| Q | Go down one floor |
+| Shift + E | Go to top floor |
+| Shift + Q | Go to ground floor |
+
+## Gameplay Recording
+
+Gameplay recording starts automatically when the game launches.
+
+Output:
+
+```text
+recording.mp4
+```
+
+The recording system uses:
+- H.264 video encoding.
+- 60 FPS target.
+- CRF 18 quality setting.
+- Background encoding to reduce gameplay interruption.
+- Frame timestamps to preserve gameplay timing.
+
+The recorder captures the rendered back buffer before presentation. Encoding runs on a separate worker thread.
+
+Recording performance depends on GPU readback speed, resolution and hardware.
+
+Press **P** to save a screenshot as:
+
+```text
+scene.png
+```
+
+## Project Structure
 
 ```text
 bckings2/
 ├── main.py
-├── arena_building.py
+├── record.py
 ├── aircraft.py
+├── airport.py
+├── arena_building.py
 ├── car.py
 ├── forest.py
 ├── hills.py
@@ -139,43 +196,61 @@ bckings2/
     ├── body.py
     ├── human.py
     ├── skeleton.py
-    └── animations.py
+    ├── animations.py
+    └── girl2.py
 ```
+
+### Module Descriptions
 
 | Module | Responsibility |
 |---|---|
-| `main.py` | Game loop, input, camera and rendering |
-| `arena_building.py` | College campus and building geometry |
-| `aircraft.py` | Aircraft model and flight mechanics |
-| `car.py` | Car model and driving mechanics |
-| `forest.py` | Forest generation and deer |
-| `hills.py` | Terrain and sky |
-| `ice.py` | Antarctic terrain and icebergs |
-| `sea.py` | Coast, water and ship |
-| `tower.py` | Tower, interiors, lift and collision |
-| `weapons.py` | Weapons and firing behaviour |
+| `main.py` | Main game loop, input, camera and rendering |
+| `record.py` | Asynchronous MP4 recording |
+| `aircraft.py` | Aircraft and flight mechanics |
+| `airport.py` | Airport environment and infrastructure |
+| `arena_building.py` | College campus and building |
+| `car.py` | Car physics and driving |
+| `forest.py` | Forest generation and wildlife |
+| `hills.py` | Terrain and hills |
+| `ice.py` | Antarctic environment and penguins |
 | `mjolnir.py` | Mjölnir model and mechanics |
-| `human/` | Procedural character, skeleton and animations |
+| `oak.py` | Procedural tree generation |
+| `sea.py` | Water, coastline and ship |
+| `tower.py` | Tower, floors and lift |
+| `weapons.py` | Weapon mechanics |
+| `human/` | Character models, skeletons and animations |
 
-## Technical notes
+## Technical Details
 
-- World meshes are generated in Python and uploaded to OpenGL vertex buffers.
-- The main renderer uses GLSL shaders.
-- Geometry uses a custom vertex format containing position, normal and colour.
-- The human subsystem uses NumPy and OpenGL compatibility functions.
-- A 4096 × 4096 depth texture is used for shadow mapping.
-- No separate asset download or build step is currently required.
+- Python-based game architecture.
+- GLFW for window management and input.
+- PyOpenGL for graphics rendering.
+- GLSL shaders for rendering.
+- NumPy for numerical operations.
+- Procedural mesh generation.
+- OpenGL vertex buffers.
+- Depth-texture shadow mapping.
+- Animated water and lighting.
+- PyAV for H.264 video encoding.
 
-## Project status
+Most environment and character geometry is generated procedurally.
 
-BCKings2 is a work in progress and should be considered an experimental game prototype. Features, controls, performance and compatibility may change during development. There is currently no packaged installer or formal release.
+## Project Status
+
+BCKings2 is an experimental game under active development.
+
+Features, controls, world layout, performance and compatibility may change. The project is not yet a packaged commercial release.
 
 ## License
 
-No license file is currently provided. All rights are reserved by the copyright holder unless a license is added. Contact the author before redistributing or reusing the code.
+No license file is currently provided. All rights are reserved by the copyright holder unless a license is added.
 
-## Game screenshots
+## Screenshots
 
-<img width="1280" height="749" alt="scene" src="https://github.com/user-attachments/assets/874001a9-1451-46de-bed0-03ca63761a14" />
-<img width="1280" height="749" alt="scene2" src="https://github.com/user-attachments/assets/87c0fea5-388a-4537-8bd2-859c97a75f31" />
+<img width="1280" height="749" alt="image" src="https://github.com/user-attachments/assets/708b411f-770a-49e1-a41b-440a66582cd7" />
 
+<img width="1280" height="749" alt="image" src="https://github.com/user-attachments/assets/cba1ac1c-472c-44e6-b2b7-a66436ce4ce5" />
+
+---
+
+**BCKings2 - Explore. Fly. Drive. Sail. Build.**
